@@ -297,6 +297,30 @@ const NESTED_REF_INNER = Ref{Any}(nothing)
     end
 end
 
+# An element whose copier completes its own Memory directly and then copies a partial Array over a
+# second Memory, to verify the outer frame never deletes a live `_CopiedSlots` tracker mid-call.
+struct TrackerElem
+    owner::Ptr{Cvoid}
+    tag::Int
+end
+const TRACKER_OWNERS = Dict{Ptr{Cvoid}, Any}()
+const TRACKER_SECOND = Ref{Any}(nothing)
+@static if isdefined(Base, :Memory)
+    function SpecializedDeepcopy.specialized_deepcopy_internal(x::TrackerElem, copies)
+        owner = get(TRACKER_OWNERS, x.owner, nothing)
+        if owner !== nothing
+            copied_owner = specialized_deepcopy_internal(owner, copies)
+            second = TRACKER_SECOND[]
+            if second !== nothing
+                TRACKER_SECOND[] = nothing
+                specialized_deepcopy_internal(second, copies)
+            end
+            return TrackerElem(pointer_from_objref(copied_owner), x.tag)
+        end
+        return TrackerElem(C_NULL, x.tag)
+    end
+end
+
 # A user type with a custom method on Type{CustomTypeTag} to verify 1-arg and 2-arg parity.
 struct CustomTypeTag end
 const CUSTOM_TYPE_TAG_CALLS = Ref(0)
@@ -982,6 +1006,30 @@ end
             copied_overlaps = specialized_deepcopy(overlap_slices, overlap_copies)
             @test all(s -> s == Union{Cstring, Int}[1:64...] && s.ref.mem === copied_overlaps[1].ref.mem !== ordered_mem, copied_overlaps)
             @test !haskey(overlap_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            # Completing one Memory and then starting a partial copy of a second Memory inside an
+            # element copier must keep the second Memory's slot mask alive until the top-level call ends.
+            tr_mem1 = Memory{TrackerElem}(undef, 2)
+            tr_addr1 = pointer_from_objref(tr_mem1)
+            TRACKER_OWNERS[tr_addr1] = tr_mem1
+            tr_mem1[1] = TrackerElem(tr_addr1, 1)
+            tr_mem1[2] = TrackerElem(C_NULL, 2)
+            tr_v1 = Base.wrap(Array, memoryref(tr_mem1, 1), (1,))
+            tr_mem2 = Memory{TrackerElem}(undef, 2)
+            tr_mem2[1] = TrackerElem(C_NULL, 4)
+            tr_mem2[2] = TrackerElem(C_NULL, 5)
+            tr_v2 = Base.wrap(Array, memoryref(tr_mem2, 1), (1,))
+            try
+                TRACKER_SECOND[] = tr_v2
+                c_tr_v1, c_tr_m2 = specialized_deepcopy((tr_v1, tr_mem2))
+                @test c_tr_v1[1].tag == 1 && c_tr_m2[1].tag == 4 && c_tr_m2[2].tag == 5
+                TRACKER_SECOND[] = tr_v2
+                tr_copies = IdDict{Any, Any}()
+                specialized_deepcopy(tr_v1, tr_copies)
+                @test !haskey(tr_copies, tr_mem2) && !haskey(tr_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            finally
+                TRACKER_SECOND[] = nothing
+                delete!(TRACKER_OWNERS, tr_addr1)
+            end
         end
         @test_throws PointerCopyError(WeakRef, nothing) specialized_deepcopy(WeakRef(Owner(1.0)))
         mktemp() do _, io

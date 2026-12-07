@@ -409,7 +409,6 @@ end
                 slots.pending_last = off + len - 1
                 copied_ref = _copy_value(ref, copies)
                 slots.pending_mem, slots.pending_first, slots.pending_last = prev_mem, prev_first, prev_last
-                prev_mem === nothing && isempty(slots.masks) && delete!(copies, _COPIED_SLOTS)
                 setfield!(y, :ref, copied_ref)
                 setfield!(y, :size, getfield(x, :size))
                 return y
@@ -461,7 +460,6 @@ end
                         full && delete!(slots.masks, x)
                         _copy_element_range!(y, x, copies, first_idx, last_idx, state)
                         !full && state.remaining == 0 && delete!(slots.masks, x)
-                        slots.pending_mem === nothing && isempty(slots.masks) && delete!(copies, _COPIED_SLOTS)
                     end
                     return y
                 elseif has_pending
@@ -470,10 +468,7 @@ end
                     state = _SlotMask(1, 0, length(x), nothing)
                     slots.masks[x] = state
                     _copy_element_range!(y, x, copies, first_idx, last_idx, state)
-                    if state.remaining == 0
-                        delete!(slots.masks, x)
-                        slots.pending_mem === nothing && isempty(slots.masks) && delete!(copies, _COPIED_SLOTS)
-                    end
+                    state.remaining == 0 && delete!(slots.masks, x)
                     return y
                 end
             end

@@ -56,10 +56,10 @@ mutable struct _ConversionSlot
     @atomic key::Any
 end
 
-struct _ConversionTable
-    world::UInt
-    mask::UInt
-    slots::Vector{_ConversionSlot}
+mutable struct _ConversionTable
+    const world::UInt
+    const mask::UInt
+    const slots::Vector{_ConversionSlot}
 end
 
 const _EMPTY_CONVERSION_TABLE = _ConversionTable(UInt(0), UInt(0), _ConversionSlot[])
@@ -73,7 +73,7 @@ function _table_insert!(tbl::_ConversionTable, @nospecialize(objT), ok::Bool)
     mask = tbl.mask
     idx = objectid(objT) & mask
     while true
-        slot = @inbounds slots[idx + 1]
+        slot = slots[idx + 1]
         k = @atomic :monotonic slot.key
         k === objT && return false
         if k === _EMPTY_SLOT
@@ -140,7 +140,7 @@ function base_conversion(@nospecialize(objT), @nospecialize(root))
         mask = tbl.mask
         idx = objectid(objT) & mask
         while true
-            slot = @inbounds slots[idx + 1]
+            slot = slots[idx + 1]
             k = @atomic :acquire slot.key
             k === objT && return @atomic :monotonic slot.value
             k === _EMPTY_SLOT && break
