@@ -862,15 +862,15 @@ end
             @test specialized_deepcopy(pushed) == U[live_val]
             reshaped = reshape(pushed, 1, 1)
             copied_v, copied_r = specialized_deepcopy((pushed, reshaped))
+            @test copied_v == pushed && copied_r == reshaped
             copied_v[1] = alt_val
-            orig_shares = reshaped isa Array ? (isdefined(Base, :Memory) && pushed.ref.mem === reshaped.ref.mem) : true
-            @test (copied_r[1, 1] == alt_val) == orig_shares && pushed[1] == live_val
+            @test copied_r[1, 1] == (reshaped isa Array ? live_val : alt_val) && pushed[1] == live_val
             @static if isdefined(Base, :Memory)
                 wrapped = Base.wrap(Array, pushed.ref, (1,))
                 cw_v, cw_r = specialized_deepcopy((pushed, wrapped))
-                @test cw_v.ref.mem === cw_r.ref.mem !== pushed.ref.mem
+                @test cw_v == pushed && cw_r == wrapped && cw_v.ref.mem !== pushed.ref.mem && cw_r.ref.mem !== pushed.ref.mem
                 cw_v[1] = alt_val
-                @test cw_r[1] == alt_val && pushed[1] == live_val
+                @test pushed[1] == live_val
             end
         end
         popped_ptr = Union{Nothing, Ptr{Cvoid}}[address]
@@ -880,35 +880,35 @@ end
         pop!(popped_handle)
         @test isempty(specialized_deepcopy(popped_handle))
         @static if isdefined(Base, :Memory)
-            # Shared backing Memory slices and direct Memory references still copy every reachable slot.
+            # Partial slices copy their visible elements without touching spare capacity; when the
+            # full Memory is reached first, subsequent partial slices reuse its complete copy.
             mem = Memory{Union{Cstring, Int}}(undef, 2)
             mem[1], mem[2] = 10, 20
             seg1 = Base.wrap(Array, memoryref(mem, 1), (1,))
             seg2 = Base.wrap(Array, memoryref(mem, 2), (1,))
             for value in ((seg1, seg2), (seg2, seg1))
                 c1, c2 = specialized_deepcopy(value)
-                @test c1.ref.mem === c2.ref.mem !== mem
+                @test c1.ref.mem !== mem && c2.ref.mem !== mem
                 @test (value[1] === seg1 ? (c1[1], c2[1]) : (c2[1], c1[1])) == (10, 20)
             end
-            for value in ((seg1, mem), (mem, seg1))
-                copied = specialized_deepcopy(value)
-                c_seg, c_mem = value[1] === seg1 ? copied : reverse(copied)
-                @test c_seg.ref.mem === c_mem !== mem && c_mem[1] == 10 && c_mem[2] == 20
-            end
+            c_seg, c_mem = specialized_deepcopy((seg1, mem))
+            @test c_seg[1] == 10 && c_mem !== mem && c_mem[1] == 10 && c_mem[2] == 20
+            c_mem2, c_seg2 = specialized_deepcopy((mem, seg1))
+            @test c_seg2.ref.mem === c_mem2 !== mem && c_seg2[1] == 10 && c_mem2[2] == 20
             # After a partial slice copy returns, the caller owns its spare capacity (e.g. `push!`).
             # Copying the original Memory later with the same `copies` must not overwrite pushed data,
-            # and `_COPIED_SLOTS` must not remain in `copies` after the call returns.
+            # and `_PARTIAL_MEMORY` must not remain in `copies` after the call returns.
             mem3 = Memory{Union{Cstring, Int}}(undef, 3)
             mem3[1] = 1; mem3[2] = 2; mem3[3] = 3
             slice1 = Base.wrap(Array, memoryref(mem3, 1), (1,))
             shared_copies = IdDict{Any, Any}()
             c_slice1 = specialized_deepcopy(slice1, shared_copies)
-            @test !haskey(shared_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            @test !haskey(shared_copies, SpecializedDeepcopy._PARTIAL_MEMORY)
             push!(c_slice1, 40)
             c_mem3 = specialized_deepcopy(mem3, shared_copies)
             @test c_slice1 == Union{Cstring, Int}[1, 40]
             @test collect(c_mem3) == Union{Cstring, Int}[1, 2, 3] && c_mem3 !== mem3
-            @test !haskey(shared_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            @test !haskey(shared_copies, SpecializedDeepcopy._PARTIAL_MEMORY)
             # A hidden pointer slot is ignored when only `seg1` is copied, but rejected when `mem` is reached.
             mem_hidden_ptr = Memory{Union{Cstring, Int}}(undef, 2)
             mem_hidden_ptr[1] = 10
@@ -928,7 +928,7 @@ end
             pushed_copies = IdDict{Any, Any}()
             copied_pushed = specialized_deepcopy(pushed_handles, pushed_copies)
             @test CLEARED_HANDLE_MEM_CALLS[] == 2 && copied_pushed[1].address == C_NULL
-            @test !haskey(pushed_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            @test !haskey(pushed_copies, SpecializedDeepcopy._PARTIAL_MEMORY)
             # A custom Memory copier for a plain element type that reaches its owning Array sees one copy.
             plain_arr = [PlainMemElem(1), PlainMemElem(2)]
             PLAIN_MEM_OWNERS[plain_arr.ref.mem] = plain_arr
@@ -957,7 +957,7 @@ end
                 NESTED_REF_INNER[] = nothing
             end
             # A partial view over a Memory whose element copier follows a pointer back to the backing Memory
-            # must mark the slot in progress first and avoid infinite recursion (including 50,000 flat elements).
+            # must avoid infinite recursion and stack overflow (including 50,000 flat elements).
             reloc_mem = Memory{SelfRelocPtr}(undef, 2)
             reloc_addr = pointer_from_objref(reloc_mem)
             SELF_RELOC_OWNERS[reloc_addr] = reloc_mem
@@ -966,9 +966,11 @@ end
             reloc_view = Base.wrap(Array, memoryref(reloc_mem, 1), (1,))
             SELF_RELOC_CALLS[] = 0
             copied_view = specialized_deepcopy(reloc_view)
-            @test SELF_RELOC_CALLS[] == 2
-            @test copied_view[1].owner == pointer_from_objref(copied_view.ref.mem)
-            @test copied_view.ref.mem !== reloc_mem
+            copied_reloc_mem = SELF_RELOC_OWNERS[copied_view[1].owner]
+            @test copied_reloc_mem !== reloc_mem && copied_view.ref.mem !== reloc_mem
+            @test copied_reloc_mem[1].owner == copied_view[1].owner && copied_reloc_mem[2].owner == C_NULL
+            delete!(SELF_RELOC_OWNERS, reloc_addr)
+            delete!(SELF_RELOC_OWNERS, copied_view[1].owner)
             big_reloc_mem = Memory{SelfRelocPtr}(undef, 50_000)
             big_reloc_addr = pointer_from_objref(big_reloc_mem)
             SELF_RELOC_OWNERS[big_reloc_addr] = big_reloc_mem
@@ -976,19 +978,18 @@ end
                 big_reloc_mem[i] = SelfRelocPtr(big_reloc_addr)
             end
             big_view = Base.wrap(Array, memoryref(big_reloc_mem, 1), (1,))
-            SELF_RELOC_CALLS[] = 0
             copied_big = nothing
             try
                 copied_big = specialized_deepcopy(big_view)
-                big_copied_addr = pointer_from_objref(copied_big.ref.mem)
-                @test SELF_RELOC_CALLS[] == 50_000
-                @test copied_big.ref.mem !== big_reloc_mem
-                @test all(e -> e.owner == big_copied_addr, copied_big.ref.mem)
+                big_copied_addr = copied_big[1].owner
+                big_copied_mem = SELF_RELOC_OWNERS[big_copied_addr]
+                @test big_copied_mem !== big_reloc_mem && copied_big.ref.mem !== big_reloc_mem
+                @test all(e -> e.owner == big_copied_addr, big_copied_mem)
             finally
                 delete!(SELF_RELOC_OWNERS, big_reloc_addr)
-                copied_big !== nothing && delete!(SELF_RELOC_OWNERS, pointer_from_objref(copied_big.ref.mem))
+                copied_big !== nothing && delete!(SELF_RELOC_OWNERS, copied_big[1].owner)
             end
-            # Ordered, descending, and overlapping slices preserve shared Memory and clean up `_COPIED_SLOTS`.
+            # Ordered, descending, and overlapping slices copy their visible values cleanly and leave no tracker key.
             ordered_mem = Memory{Union{Cstring, Int}}(undef, 128)
             for i in 1:128
                 ordered_mem[i] = i
@@ -998,16 +999,16 @@ end
                 ordered_copies = IdDict{Any, Any}()
                 copied_slices = specialized_deepcopy(slices, ordered_copies)
                 expected_vals = [s[1] for s in slices]
-                @test all(i -> copied_slices[i][1] == expected_vals[i] && copied_slices[i].ref.mem === copied_slices[1].ref.mem !== ordered_mem, 1:128)
-                @test !haskey(ordered_copies, SpecializedDeepcopy._COPIED_SLOTS)
+                @test all(i -> copied_slices[i][1] == expected_vals[i] && copied_slices[i].ref.mem !== ordered_mem, 1:128)
+                @test !haskey(ordered_copies, SpecializedDeepcopy._PARTIAL_MEMORY)
             end
             overlap_slices = [Base.wrap(Array, memoryref(ordered_mem, 1), (64,)) for _ in 1:10]
             overlap_copies = IdDict{Any, Any}()
             copied_overlaps = specialized_deepcopy(overlap_slices, overlap_copies)
-            @test all(s -> s == Union{Cstring, Int}[1:64...] && s.ref.mem === copied_overlaps[1].ref.mem !== ordered_mem, copied_overlaps)
-            @test !haskey(overlap_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            @test all(s -> s == Union{Cstring, Int}[1:64...] && s.ref.mem !== ordered_mem, copied_overlaps)
+            @test !haskey(overlap_copies, SpecializedDeepcopy._PARTIAL_MEMORY)
             # Completing one Memory and then starting a partial copy of a second Memory inside an
-            # element copier must keep the second Memory's slot mask alive until the top-level call ends.
+            # element copier must neither half-copy the second Memory nor leave it in `copies`.
             tr_mem1 = Memory{TrackerElem}(undef, 2)
             tr_addr1 = pointer_from_objref(tr_mem1)
             TRACKER_OWNERS[tr_addr1] = tr_mem1
@@ -1025,7 +1026,7 @@ end
                 TRACKER_SECOND[] = tr_v2
                 tr_copies = IdDict{Any, Any}()
                 specialized_deepcopy(tr_v1, tr_copies)
-                @test !haskey(tr_copies, tr_mem2) && !haskey(tr_copies, SpecializedDeepcopy._COPIED_SLOTS)
+                @test !haskey(tr_copies, tr_mem2) && !haskey(tr_copies, SpecializedDeepcopy._PARTIAL_MEMORY)
             finally
                 TRACKER_SECOND[] = nothing
                 delete!(TRACKER_OWNERS, tr_addr1)

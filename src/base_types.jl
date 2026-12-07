@@ -271,40 +271,10 @@ end
 @static if isdefined(Base, :Memory)
     # Spare or popped slots of a Memory with an inline pointer-containing element type are readable
     # as raw pointers even when no Array covers them. When an Array covers only part of its Memory,
-    # record which slots have been copied so unreached spare capacity is skipped while shared
-    # slices, direct Memory references, and custom Memory{T} methods still work.
-    # A single contiguous copied interval `lo:hi` handles the common case (one spare-capacity Vector
-    # or repeated overlapping aliases) in O(1) without allocating a BitVector; `copied` is allocated
-    # lazily only when disjoint or left-extending slices arrive.
-    mutable struct _SlotMask
-        lo::Int
-        hi::Int
-        remaining::Int
-        copied::Union{Nothing, BitVector}
-    end
-    mutable struct _CopiedSlots
-        pending_mem::Any
-        pending_first::Int
-        pending_last::Int
-        masks::IdDict{Any, _SlotMask}
-    end
-    _CopiedSlots() = _CopiedSlots(nothing, 1, 0, IdDict{Any, _SlotMask}())
-    mutable struct _CopiedSlotsKey end
-    const _COPIED_SLOTS = _CopiedSlotsKey()
-
-    # After a top-level copy returns, the caller owns any returned partial Arrays and may mutate
-    # their spare capacity (e.g. via `push!`). Remove still-incomplete Memories from `copies` so a
-    # later call sharing `copies` never overwrites caller data in those slots, and drop the tracker.
-    function _finish_copied_slots!(copies)
-        slots_any = get(copies, _COPIED_SLOTS, nothing)
-        slots_any === nothing && return nothing
-        slots = slots_any::_CopiedSlots
-        for mem in keys(slots.masks)
-            delete!(copies, mem)
-        end
-        delete!(copies, _COPIED_SLOTS)
-        return nothing
-    end
+    # pass its visible range to the default Memory copier so unreached spare capacity is skipped,
+    # while still routing through MemoryRef and Memory so custom methods run.
+    mutable struct _PartialMemoryKey end
+    const _PARTIAL_MEMORY = _PartialMemoryKey()
 
     function _has_inline_raw_pointer(@nospecialize(T))
         inline = isbitstype(T) || Base.isbitsunion(T) ||
@@ -313,73 +283,14 @@ end
     end
     @generated _inline_raw_pointer(::Type{T}) where {T} = _has_inline_raw_pointer(T)
 
-    @generated function _copy_element_range_bits!(y, x, copies, first_idx::Int, last_idx::Int, state::_SlotMask, copied::BitVector)
+    @generated function _copy_element_range!(y, x, copies, first_idx::Int, last_idx::Int)
         step = _copy_with_expr(rhs -> :(y[i] = $rhs), :xi, eltype(x))
         return quote
-            i = first_idx
-            while i <= last_idx
-                j = findnext(!, copied, i)
-                (j === nothing || j > last_idx) && break
-                i = j::Int
-                # Mark the slot before copying it so a cycle back to the Memory does not re-enter it.
-                copied[i] = true
-                state.remaining -= 1
+            for i in first_idx:last_idx
                 if isassigned(x, i)
                     xi = x[i]
                     $step
                 end
-                i += 1
-            end
-            if state.lo > state.hi
-                state.lo, state.hi = first_idx, last_idx
-            elseif first_idx <= state.hi + 1 && last_idx >= state.lo - 1
-                state.lo = min(state.lo, first_idx)
-                state.hi = max(state.hi, last_idx)
-            elseif (last_idx - first_idx) > (state.hi - state.lo)
-                state.lo, state.hi = first_idx, last_idx
-            end
-            return y
-        end
-    end
-
-    @generated function _copy_element_range!(y, x, copies, first_idx::Int, last_idx::Int, state::_SlotMask)
-        step = _copy_with_expr(rhs -> :(y[i] = $rhs), :xi, eltype(x))
-        return quote
-            first_idx > last_idx && return y
-            state.lo <= first_idx && last_idx <= state.hi && return y
-            copied = state.copied
-            if copied !== nothing
-                return _copy_element_range_bits!(y, x, copies, first_idx, last_idx, state, copied)
-            end
-            if state.lo > state.hi
-                state.lo = first_idx
-                state.hi = first_idx - 1
-                i = first_idx
-            elseif state.lo <= first_idx && first_idx <= state.hi + 1
-                i = state.hi + 1
-            else
-                copied = falses(length(x))
-                copied[state.lo:state.hi] .= true
-                state.copied = copied
-                return _copy_element_range_bits!(y, x, copies, first_idx, last_idx, state, copied)
-            end
-            while i <= last_idx
-                copied = state.copied
-                if copied !== nothing
-                    return _copy_element_range_bits!(y, x, copies, i, last_idx, state, copied)
-                end
-                if state.lo <= i && i <= state.hi
-                    i = state.hi + 1
-                    continue
-                end
-                # Mark the slot before copying it so a cycle back to the Memory does not re-enter it.
-                state.hi = i
-                state.remaining -= 1
-                if isassigned(x, i)
-                    xi = x[i]
-                    $step
-                end
-                i += 1
             end
             return y
         end
@@ -402,29 +313,22 @@ end
             off = Base.memoryrefoffset(ref)
             len = length(x)
             if off != 1 || len != length(mem)
-                slots = get!(_CopiedSlots, copies, _COPIED_SLOTS)::_CopiedSlots
-                prev_mem, prev_first, prev_last = slots.pending_mem, slots.pending_first, slots.pending_last
-                slots.pending_mem = mem
-                slots.pending_first = off
-                slots.pending_last = off + len - 1
+                prev = get(copies, _PARTIAL_MEMORY, nothing)
+                copies[_PARTIAL_MEMORY] = (mem, off, off + len - 1)
                 copied_ref = _copy_value(ref, copies)
-                slots.pending_mem, slots.pending_first, slots.pending_last = prev_mem, prev_first, prev_last
+                prev === nothing ? delete!(copies, _PARTIAL_MEMORY) : (copies[_PARTIAL_MEMORY] = prev)
                 setfield!(y, :ref, copied_ref)
                 setfield!(y, :size, getfield(x, :size))
                 return y
             else
-                slots_any = get(copies, _COPIED_SLOTS, nothing)
-                if slots_any !== nothing
-                    slots = slots_any::_CopiedSlots
-                    if slots.pending_mem === mem
-                        prev_mem, prev_first, prev_last = slots.pending_mem, slots.pending_first, slots.pending_last
-                        slots.pending_mem = nothing
-                        copied_ref = _copy_value(ref, copies)
-                        slots.pending_mem, slots.pending_first, slots.pending_last = prev_mem, prev_first, prev_last
-                        setfield!(y, :ref, copied_ref)
-                        setfield!(y, :size, getfield(x, :size))
-                        return y
-                    end
+                prev = get(copies, _PARTIAL_MEMORY, nothing)
+                if prev !== nothing && first(prev::Tuple{Any, Int, Int}) === mem
+                    delete!(copies, _PARTIAL_MEMORY)
+                    copied_ref = _copy_value(ref, copies)
+                    copies[_PARTIAL_MEMORY] = prev
+                    setfield!(y, :ref, copied_ref)
+                    setfield!(y, :size, getfield(x, :size))
+                    return y
                 end
             end
         end
@@ -442,33 +346,16 @@ end
 
     function specialized_deepcopy_internal(x::Memory{T}, copies) where {T}
         if _inline_raw_pointer(T)
-            slots_any = get(copies, _COPIED_SLOTS, nothing)
-            if slots_any !== nothing
-                slots = slots_any::_CopiedSlots
-                has_pending = slots.pending_mem === x
-                first_idx = has_pending ? slots.pending_first : 1
-                last_idx = has_pending ? slots.pending_last : length(x)
-                has_pending && (slots.pending_mem = nothing)
-                cached = get(copies, x, _NOT_FOUND)
-                if cached !== _NOT_FOUND
-                    y = cached::Memory{T}
-                    state = get(slots.masks, x, nothing)
-                    if state !== nothing
-                        full = first_idx == 1 && last_idx == length(x)
-                        # Remove from masks before a full scan so recursive references back to `x`
-                        # return `y` immediately instead of re-entering the scan and overflowing the stack.
-                        full && delete!(slots.masks, x)
-                        _copy_element_range!(y, x, copies, first_idx, last_idx, state)
-                        !full && state.remaining == 0 && delete!(slots.masks, x)
-                    end
-                    return y
-                elseif has_pending
+            pending = get(copies, _PARTIAL_MEMORY, nothing)
+            if pending !== nothing
+                p_mem, first_idx, last_idx = pending::Tuple{Any, Int, Int}
+                if p_mem === x
+                    delete!(copies, _PARTIAL_MEMORY)
+                    cached = get(copies, x, _NOT_FOUND)
+                    cached !== _NOT_FOUND && return cached::Memory{T}
+                    # Do not memoize the partial copy under `x`: only `first_idx:last_idx` are copied.
                     y = Memory{T}(undef, length(x))
-                    copies[x] = y
-                    state = _SlotMask(1, 0, length(x), nothing)
-                    slots.masks[x] = state
-                    _copy_element_range!(y, x, copies, first_idx, last_idx, state)
-                    state.remaining == 0 && delete!(slots.masks, x)
+                    _copy_element_range!(y, x, copies, first_idx, last_idx)
                     return y
                 end
             end
@@ -485,7 +372,6 @@ end
         return y
     end
 else
-    _finish_copied_slots!(copies) = nothing
     # Julia 1.10: copy each array's buffer separately, matching Base.deepcopy for reshape aliases.
     function specialized_deepcopy_internal(x::Array{T, N}, copies) where {T, N}
         cached = get(copies, x, _NOT_FOUND)

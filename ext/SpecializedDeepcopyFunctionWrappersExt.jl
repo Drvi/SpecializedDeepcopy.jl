@@ -44,89 +44,16 @@ end
 _ref_param(::Base.RefValue{T}) where {T} = T
 _base_ref_ptr(copied::Base.RefValue{T}) where {T} = convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{T}, copied))
 
-# Cache `which(Base.unsafe_convert, ...)` per `(world, objT)` in a write-once open-addressed table
-# so hot-path copies avoid ~3 µs / 64 allocations of method-table lookup with O(1) lock-free reads
-# and O(1) amortized insertions (doubling only at 50% load). Any method definition bumps the world
-# counter and immediately invalidates the table.
-struct _EmptySlot end
-const _EMPTY_SLOT = _EmptySlot()
-
-mutable struct _ConversionSlot
-    @atomic value::Bool
-    @atomic key::Any
-end
-
-mutable struct _ConversionTable
-    const world::UInt
-    const mask::UInt
-    const slots::Vector{_ConversionSlot}
-end
-
-const _EMPTY_CONVERSION_TABLE = _ConversionTable(UInt(0), UInt(0), _ConversionSlot[])
-
-function _new_conversion_table(world::UInt, n::Int)
-    return _ConversionTable(world, UInt(n - 1), [_ConversionSlot(false, _EMPTY_SLOT) for _ in 1:n])
-end
-
-function _table_insert!(tbl::_ConversionTable, @nospecialize(objT), ok::Bool)
-    slots = tbl.slots
-    mask = tbl.mask
-    idx = objectid(objT) & mask
-    while true
-        slot = slots[idx + 1]
-        k = @atomic :monotonic slot.key
-        k === objT && return false
-        if k === _EMPTY_SLOT
-            @atomic :monotonic slot.value = ok
-            @atomic :release slot.key = objT
-            return true
-        end
-        idx = (idx + 1) & mask
-    end
-end
-
-mutable struct _ConversionCache
-    @atomic table::_ConversionTable
-    count::Int
-end
-const _CONVERSION_CACHE = _ConversionCache(_EMPTY_CONVERSION_TABLE, 0)
+# Cache `which(Base.unsafe_convert, ...)` per `(world, objT)` in an IdDict guarded by a lock held
+# only around the dictionary lookup/update (never around `which`). Any method definition advances
+# the world counter and clears the cache.
 const _CONVERSION_LOCK = ReentrantLock()
+const _CONVERSION_WORLD = Ref(UInt(0))
+const _CONVERSION_CACHE = IdDict{Any, Bool}()
 
 function _compute_base_conversion(::Type{T}) where {T}
     return which(Base.unsafe_convert, Tuple{Type{Ref{T}}, Base.RefValue{T}}).module === Base &&
            which(Base.unsafe_convert, Tuple{Type{Ptr{T}}, Base.RefValue{T}}).module === Base
-end
-
-@noinline function _base_conversion_slow(@nospecialize(objT), world::UInt)
-    ok = _compute_base_conversion(objT)
-    Base.get_world_counter() == world || return ok
-    lock(_CONVERSION_LOCK) do
-        Base.get_world_counter() == world || return
-        tbl = @atomic :monotonic _CONVERSION_CACHE.table
-        if tbl.world != world
-            tbl = _new_conversion_table(world, 64)
-            _table_insert!(tbl, objT, ok)
-            _CONVERSION_CACHE.count = 1
-            @atomic :release _CONVERSION_CACHE.table = tbl
-            return
-        end
-        if 2 * (_CONVERSION_CACHE.count + 1) > length(tbl.slots)
-            grown = _new_conversion_table(world, 2 * length(tbl.slots))
-            for slot in tbl.slots
-                k = @atomic :monotonic slot.key
-                k === _EMPTY_SLOT && continue
-                _table_insert!(grown, k, @atomic :monotonic slot.value)
-            end
-            inserted = _table_insert!(grown, objT, ok)
-            inserted && (_CONVERSION_CACHE.count += 1)
-            @atomic :release _CONVERSION_CACHE.table = grown
-            return
-        end
-        if _table_insert!(tbl, objT, ok)
-            _CONVERSION_CACHE.count += 1
-        end
-    end
-    return ok
 end
 
 # Base's unsafe_convert(Ref{T}, root) delegates to unsafe_convert(Ptr{T}, root). Check both methods:
@@ -134,27 +61,34 @@ end
 function base_conversion(@nospecialize(objT), @nospecialize(root))
     root isa Base.RefValue && _ref_param(root) === objT || return false
     world = Base.get_world_counter()
-    tbl = @atomic :acquire _CONVERSION_CACHE.table
-    if tbl.world == world
-        slots = tbl.slots
-        mask = tbl.mask
-        idx = objectid(objT) & mask
-        while true
-            slot = slots[idx + 1]
-            k = @atomic :acquire slot.key
-            k === objT && return @atomic :monotonic slot.value
-            k === _EMPTY_SLOT && break
-            idx = (idx + 1) & mask
-        end
+    lock(_CONVERSION_LOCK)
+    cached = try
+        _CONVERSION_WORLD[] == world ? get(_CONVERSION_CACHE, objT, nothing) : nothing
+    finally
+        unlock(_CONVERSION_LOCK)
     end
-    return _base_conversion_slow(objT, world)
+    cached !== nothing && return cached::Bool
+    ok = _compute_base_conversion(objT)
+    Base.get_world_counter() == world || return ok
+    lock(_CONVERSION_LOCK)
+    try
+        Base.get_world_counter() == world || return ok
+        if _CONVERSION_WORLD[] != world
+            empty!(_CONVERSION_CACHE)
+            _CONVERSION_WORLD[] = world
+        end
+        _CONVERSION_CACHE[objT] = ok
+    finally
+        unlock(_CONVERSION_LOCK)
+    end
+    return ok
 end
 
 if ccall(:jl_generating_output, Cint, ()) == 1
     let
         specialized_deepcopy(FunctionWrapper{Float64, Tuple{Float64}}(identity))
-        @atomic :release _CONVERSION_CACHE.table = _EMPTY_CONVERSION_TABLE
-        _CONVERSION_CACHE.count = 0
+        empty!(_CONVERSION_CACHE)
+        _CONVERSION_WORLD[] = UInt(0)
     end
 end
 

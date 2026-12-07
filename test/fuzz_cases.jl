@@ -384,11 +384,10 @@ function pointer_array_slices(rng)
             slices = [Base.wrap(Array, memoryref(mem, i), (1,)) for i in perm]
             copies = IdDict{Any, Any}()
             copied_slices = specialized_deepcopy(slices, copies)
-            shared_mem = copied_slices[1].ref.mem
-            if shared_mem === mem || !all(k -> copied_slices[k].ref.mem === shared_mem && copied_slices[k][1] == perm[k], 1:n)
-                push!(reports, "copy: shuffled slices did not preserve shared Memory and values")
+            if !all(k -> copied_slices[k].ref.mem !== mem && copied_slices[k][1] == perm[k], 1:n)
+                push!(reports, "copy: shuffled slices did not copy visible values independently")
             end
-            haskey(copies, SpecializedDeepcopy._COPIED_SLOTS) && push!(reports, "copy: completed slice mask entry was not removed from copies")
+            haskey(copies, SpecializedDeepcopy._PARTIAL_MEMORY) && push!(reports, "copy: partial-memory key was not removed from copies")
             # Hidden pointer slot: visible-only succeeds, (visible, mem) rejects.
             hidden_mem = Memory{Union{Cstring, Int}}(undef, n)
             for i in 1:(n - 1)
@@ -424,8 +423,10 @@ function pointer_array_slices(rng)
             end
             part = Base.wrap(Array, memoryref(reloc, 1), (view_len,))
             copied_part = specialized_deepcopy(part)
-            copied_addr = pointer_from_objref(copied_part.ref.mem)
-            if copied_part.ref.mem === reloc || !all(i -> copied_part[i].owner == (isodd(i) ? copied_addr : C_NULL), 1:view_len)
+            copied_addr = copied_part[1].owner
+            copied_owner = get(MEM_SELF_OWNERS, copied_addr, nothing)
+            if copied_part.ref.mem === reloc || copied_owner === nothing || copied_owner === reloc ||
+                    !all(i -> copied_part[i].owner == (isodd(i) ? copied_addr : C_NULL), 1:view_len)
                 push!(reports, "copy: self-relocating Memory{MemSelfPtr} partial view failed")
             end
             delete!(MEM_SELF_OWNERS, reloc_addr)
