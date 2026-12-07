@@ -22,11 +22,6 @@ function _workspace_copy(x::W, copies) where {W}
 end
 
 @generated function SpecializedDeepcopy.specialized_deepcopy_internal(x::Union{DiffCache, FixedSizeDiffCache}, copies)
-    for i in 1:fieldcount(x)
-        if SpecializedDeepcopy._is_raw_pointer(fieldtype(x, i))
-            return :(throw(SpecializedDeepcopy.PointerCopyError($x, $(QuoteNode(fieldname(x, i))))))
-        end
-    end
     body = Expr(:block)
     copied = Symbol[]
     for i in 1:fieldcount(x)

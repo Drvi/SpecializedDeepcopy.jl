@@ -28,10 +28,8 @@ end
 
 specialized_deepcopy_internal(x::Type, copies) = x
 
-# SimpleVector stores its elements outside its fields. Because a SimpleVector is immutable, it
-# cannot be registered before its elements are copied; check `copies` after each element so a cycle
-# through a mutable element reuses the copy registered by the recursive call instead of duplicating
-# remaining elements and overwriting `copies[x]`.
+# SimpleVector stores its elements outside its fields. `get!` keeps a copy registered by a cycle
+# through a mutable element, matching `Base.GenericCondition`, without hashing `x` per element.
 function specialized_deepcopy_internal(x::Core.SimpleVector, copies)
     x === Core.svec() && return x
     cached = get(copies, x, _NOT_FOUND)
@@ -40,8 +38,6 @@ function specialized_deepcopy_internal(x::Core.SimpleVector, copies)
     for i in eachindex(elems)
         xi = x[i]
         elems[i] = _copy_value(xi, copies)::typeof(xi)
-        cached = get(copies, x, _NOT_FOUND)
-        cached !== _NOT_FOUND && return cached::Core.SimpleVector
     end
     y = Core.svec(elems...)
     return get!(copies, x, y)::Core.SimpleVector
@@ -209,7 +205,8 @@ end
     if entries === Nothing
         return quote
             for (k, v) in x
-                y[$copy_key] = $copy_value
+                key, value = $copy_key, $copy_value
+                y[key] = value
             end
             return y
         end
@@ -220,7 +217,7 @@ end
             key, value = $copy_key, $copy_value
             y[key] = value
             idx += 1
-            @inbounds entries[idx] = key => value
+            entries[idx] = key => value
         end
         return y
     end
@@ -272,11 +269,10 @@ end
 end
 
 @static if isdefined(Base, :Memory)
-    # Inline element types that can hold raw pointers (e.g. `Union{Cstring, Int}`, `Ptr{Cvoid}`, or
-    # inline structs holding one) have no `isassigned` guard for spare/popped `Memory` capacity.
-    # Track copied slots per `Memory` only when an `Array` covers a proper subset of its backing
-    # `Memory`, so unreferenced spare capacity does not trigger false `PointerCopyError`s while
-    # shared slices, direct `Memory` references, and custom `Memory{T}` methods still work.
+    # Spare or popped slots of a Memory with an inline pointer-containing element type are readable
+    # as raw pointers even when no Array covers them. When an Array covers only part of its Memory,
+    # record which slots have been copied so unreached spare capacity is skipped while shared
+    # slices, direct Memory references, and custom Memory{T} methods still work.
     mutable struct _SlotMask
         copied::BitVector
         remaining::Int
@@ -304,8 +300,7 @@ end
             copied = state.copied
             for i in first_idx:last_idx
                 if !copied[i]
-                    # Mark in progress before calling the element copier so a cycle back to the
-                    # backing Memory skips this slot instead of recursing infinitely.
+                    # Mark the slot before copying it so a cycle back to the Memory does not re-enter it.
                     copied[i] = true
                     state.remaining -= 1
                     if isassigned(x, i)
@@ -318,24 +313,16 @@ end
         end
     end
 
-    # Construct an Array directly from its MemoryRef and size without Base.wrap's checks or
-    # Julia 1.11's GenericMemory slicing for non-1D arrays.
+    # Construct an Array shell with an empty singleton Memory (0 bytes for every N, including N = 0).
     @generated _new_array(ref::MemoryRef{T}, dims::NTuple{N, Int}) where {T, N} = Expr(:new, Array{T, N}, :ref, :dims)
 
-    # Since Julia 1.11, Array stores its shape and a MemoryRef in `size` and `ref`. Copying the ref
-    # preserves shared backing Memory and offsets. Register the empty array first so elements can
-    # refer back to it, as in Base.deepcopy. Plain (and plain-union) arrays cannot form cycles and
-    # wrap their copied MemoryRef directly, avoiding a throwaway 0-D allocation and field mutations.
+    # Since Julia 1.11, Array stores its shape and a MemoryRef in `size` and `ref`. Register the
+    # shell before copying `ref` so cycles through elements or a custom Memory{T} method see one
+    # copied Array.
     function specialized_deepcopy_internal(x::Array{T, N}, copies) where {T, N}
         cached = get(copies, x, _NOT_FOUND)
         cached !== _NOT_FOUND && return cached::Array{T, N}
-        if _plain_or_plain_union(T)
-            ref = _copy_value(getfield(x, :ref), copies)
-            y = _new_array(ref, getfield(x, :size))
-            copies[x] = y
-            return y
-        end
-        y = Array{T, N}(undef, ntuple(_ -> 0, Val(N)))
+        y = _new_array(memoryref(Memory{T}(undef, 0)), ntuple(_ -> 0, Val(N)))
         copies[x] = y
         ref = getfield(x, :ref)
         if _inline_raw_pointer(T)
@@ -349,6 +336,7 @@ end
                 slots.pending_last = off + len - 1
                 copied_ref = _copy_value(ref, copies)
                 slots.pending_mem === mem && (slots.pending_mem = nothing)
+                isempty(slots.masks) && delete!(copies, _COPIED_SLOTS)
                 setfield!(y, :ref, copied_ref)
                 setfield!(y, :size, getfield(x, :size))
                 return y
@@ -381,7 +369,10 @@ end
                     state = get(slots.masks, x, nothing)
                     if state !== nothing
                         _copy_element_range!(y, x, copies, first_idx, last_idx, state)
-                        state.remaining == 0 && delete!(slots.masks, x)
+                        if state.remaining == 0
+                            delete!(slots.masks, x)
+                            isempty(slots.masks) && delete!(copies, _COPIED_SLOTS)
+                        end
                     end
                     return y
                 elseif has_pending
@@ -390,7 +381,10 @@ end
                     state = _SlotMask(falses(length(x)), length(x))
                     slots.masks[x] = state
                     _copy_element_range!(y, x, copies, first_idx, last_idx, state)
-                    state.remaining == 0 && delete!(slots.masks, x)
+                    if state.remaining == 0
+                        delete!(slots.masks, x)
+                        isempty(slots.masks) && delete!(copies, _COPIED_SLOTS)
+                    end
                     return y
                 end
             end

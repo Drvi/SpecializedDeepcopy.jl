@@ -49,6 +49,7 @@ Do not mutate the input graph during copying.
 | `FunctionWrapper` | Retains the original object pointer | The extension copies the callable storage and rebuilds the pointer |
 | `DiffCache` / `FixedSizeDiffCache` workspaces | Copies existing workspaces | The extension starts with empty workspace containers |
 | `IdSet` | From Julia 1.11, the copied set does not find most of its members | From Julia 1.11, rebuilds the set, so lookups work |
+| Unreached spare capacity of `Array`s with inline pointer-containing element types (Julia 1.11+) | Copies every slot of the backing `Memory` | Copies only slots reachable through copied `Array`s or `Memory`s, so stale/tag-0 pointers in spare capacity do not raise `PointerCopyError` |
 | Optional non-isbits inline field described below | Calls the value's copy method | Copies its bits without a method call |
 
 The `IdSet` and `FunctionWrapper` rows fix defects of `Base.deepcopy`. From Julia 1.11, `Base.deepcopy` keeps the stale objectids of the original members in the index of the copied `IdSet`. With a `FunctionWrapper`, `Base.deepcopy` does not deep-copy a stateful callable properly: calls on the copy still use the state of the original.

@@ -387,8 +387,7 @@ function pointer_array_slices(rng)
             if shared_mem === mem || !all(k -> copied_slices[k].ref.mem === shared_mem && copied_slices[k][1] == perm[k], 1:n)
                 push!(reports, "copy: shuffled slices did not preserve shared Memory and values")
             end
-            slots = get(copies, SpecializedDeepcopy._COPIED_SLOTS, nothing)
-            slots !== nothing && !isempty(slots.masks) && push!(reports, "copy: completed slice mask was not cleared")
+            haskey(copies, SpecializedDeepcopy._COPIED_SLOTS) && push!(reports, "copy: completed slice mask entry was not removed from copies")
             # Hidden pointer slot: visible-only succeeds, (visible, mem) rejects.
             hidden_mem = Memory{Union{Cstring, Int}}(undef, n)
             for i in 1:(n - 1)
