@@ -46,6 +46,7 @@ end
 function specialized_deepcopy(x, copies::IdDict{Any, Any})
     y = _copy_value(x, copies)::typeof(x)
     _check_tables!(copies)
+    _finish_copied_slots!(copies)
     return y
 end
 

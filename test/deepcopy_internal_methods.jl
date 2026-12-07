@@ -10,6 +10,11 @@ struct Address
 end
 SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = (ADDRESS_COPY_CALLS[] += 1; Address(C_NULL))
 
+# A bare Ptr{NativeHandle} with a user-defined copier must not be blocked by SharedArray's precheck.
+struct NativeHandle end
+const NATIVE_PTR_CALLS = Ref(0)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{NativeHandle}, copies) = (NATIVE_PTR_CALLS[] += 1; Ptr{NativeHandle}(C_NULL))
+
 # A SharedArray element whose custom copier follows a pointer back to its owning SharedArray.
 struct SelfRefSharedAddress
     owner::Ptr{Cvoid}
@@ -208,6 +213,13 @@ end
     empty_pointers = SharedArray{Ptr{Float64}}(0; pids = [1])
     copied_empty_ptrs = specialized_deepcopy(empty_pointers)
     @test isempty(copied_empty_ptrs) && copied_empty_ptrs.id != empty_pointers.id
+    # Custom methods on bare Ptr{NativeHandle} must run for SharedArray too.
+    native_ptrs = SharedArray{Ptr{NativeHandle}}(2; pids = [1])
+    fill!(native_ptrs, Ptr{NativeHandle}(UInt(0x1000)))
+    NATIVE_PTR_CALLS[] = 0
+    copied_native = specialized_deepcopy(native_ptrs)
+    @test NATIVE_PTR_CALLS[] == 2 && copied_native.id != native_ptrs.id
+    @test all(==(Ptr{NativeHandle}(C_NULL)), copied_native) && all(!=(Ptr{NativeHandle}(C_NULL)), native_ptrs)
     addresses = SharedArray{Address}(2; pids = [1])
     fill!(addresses, Address(Ptr{Cvoid}(UInt(0x1000))))
     ADDRESS_COPY_CALLS[] = 0

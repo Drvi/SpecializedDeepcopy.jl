@@ -11,10 +11,11 @@ using SpecializedDeepcopy: SpecializedDeepcopy
 function SpecializedDeepcopy.specialized_deepcopy_internal(x::SharedArray{T}, copies) where {T}
     cached = get(copies, x, SpecializedDeepcopy._NOT_FOUND)
     cached !== SpecializedDeepcopy._NOT_FOUND && return cached::typeof(x)
-    # Reject bare raw-pointer elements before allocating a new shared-memory segment; user-defined
-    # element types must run after `Base.deepcopy_internal` registers `x` in `copies` so a custom
-    # copier that follows a pointer back to `x` can find the registered copy.
-    if SpecializedDeepcopy._is_raw_pointer(T) && !isempty(x)
+    # Reject bare raw-pointer elements before allocating a new shared-memory segment when no custom
+    # element copier overrides the default rejection; user-defined methods (including on Ptr{T})
+    # must run after `Base.deepcopy_internal` registers `x` in `copies` so cycles back to `x` work.
+    if SpecializedDeepcopy._is_raw_pointer(T) && !isempty(x) &&
+            which(SpecializedDeepcopy.specialized_deepcopy_internal, Tuple{T, typeof(copies)}).module === SpecializedDeepcopy
         throw(SpecializedDeepcopy.PointerCopyError(T, nothing))
     end
     y = Base.deepcopy_internal(x, copies)::typeof(x)

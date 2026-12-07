@@ -170,6 +170,22 @@ struct LatePtrLaw
 end
 (law::LatePtrLaw)(n::Int) = law.gain * n
 
+# A callable whose custom RefValue{Union{Nothing, CustomEltypeLaw}} root overrides eltype to report
+# CustomEltypeLaw while requiring custom unsafe_convert (not Base.unsafe_convert on RefValue{Union{...}}).
+struct CustomEltypeLaw
+    gain::Int
+end
+(law::CustomEltypeLaw)(n::Int) = law.gain * n
+const CUSTOM_ELTYPE_BOXES = IdDict{Any, Base.RefValue{CustomEltypeLaw}}()
+Base.eltype(::Type{Base.RefValue{Union{Nothing, CustomEltypeLaw}}}) = CustomEltypeLaw
+Base.cconvert(::Type{Ref{CustomEltypeLaw}}, law::CustomEltypeLaw) = Base.RefValue{Union{Nothing, CustomEltypeLaw}}(law)
+function Base.unsafe_convert(::Type{Ref{CustomEltypeLaw}}, r::Base.RefValue{Union{Nothing, CustomEltypeLaw}})
+    box = get!(CUSTOM_ELTYPE_BOXES, r) do
+        Ref(r[]::CustomEltypeLaw)
+    end
+    return Base.unsafe_convert(Ref{CustomEltypeLaw}, box)
+end
+
 # An immutable callable that its Ref stores boxed, because a constructor can leave a field unset.
 mutable struct LawGain
     wrapper::Any
@@ -260,6 +276,24 @@ const PLAIN_MEM_SEEN = Ref{Any}(nothing)
             PLAIN_MEM_SEEN[] = specialized_deepcopy_internal(owner, copies)
         end
         return y
+    end
+end
+
+# An inline pointer-union element whose custom MemoryRef copier copies a second partial Array before
+# delegating to its own backing Memory, to verify nested pending-range save/restore.
+struct NestedRefElem
+    value::Union{Int, Cstring}
+end
+const NESTED_REF_INNER = Ref{Any}(nothing)
+@static if isdefined(Base, :Memory)
+    function SpecializedDeepcopy.specialized_deepcopy_internal(x::MemoryRef{NestedRefElem}, copies)
+        inner = NESTED_REF_INNER[]
+        if inner !== nothing && getfield(x, :mem) !== getfield(getfield(inner, :ref), :mem)
+            specialized_deepcopy_internal(inner, copies)
+        end
+        ref = memoryref(SpecializedDeepcopy._copy_value(getfield(x, :mem), copies))
+        i = Base.memoryrefoffset(x)
+        return i == 1 ? ref : Core.memoryrefnew(ref, i, true)
     end
 end
 
@@ -837,11 +871,19 @@ end
                 c_seg, c_mem = value[1] === seg1 ? copied : reverse(copied)
                 @test c_seg.ref.mem === c_mem !== mem && c_mem[1] == 10 && c_mem[2] == 20
             end
-            # Sequential calls sharing `copies` also complete remaining slots when Memory is reached later.
+            # After a partial slice copy returns, the caller owns its spare capacity (e.g. `push!`).
+            # Copying the original Memory later with the same `copies` must not overwrite pushed data,
+            # and `_COPIED_SLOTS` must not remain in `copies` after the call returns.
+            mem3 = Memory{Union{Cstring, Int}}(undef, 3)
+            mem3[1] = 1; mem3[2] = 2; mem3[3] = 3
+            slice1 = Base.wrap(Array, memoryref(mem3, 1), (1,))
             shared_copies = IdDict{Any, Any}()
-            c_seg = specialized_deepcopy(seg1, shared_copies)
-            c_mem = specialized_deepcopy(mem, shared_copies)
-            @test c_seg.ref.mem === c_mem !== mem && c_mem[1] == 10 && c_mem[2] == 20
+            c_slice1 = specialized_deepcopy(slice1, shared_copies)
+            @test !haskey(shared_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            push!(c_slice1, 40)
+            c_mem3 = specialized_deepcopy(mem3, shared_copies)
+            @test c_slice1 == Union{Cstring, Int}[1, 40]
+            @test collect(c_mem3) == Union{Cstring, Int}[1, 2, 3] && c_mem3 !== mem3
             @test !haskey(shared_copies, SpecializedDeepcopy._COPIED_SLOTS)
             # A hidden pointer slot is ignored when only `seg1` is copied, but rejected when `mem` is reached.
             mem_hidden_ptr = Memory{Union{Cstring, Int}}(undef, 2)
@@ -875,8 +917,23 @@ end
                 delete!(PLAIN_MEM_OWNERS, plain_arr.ref.mem)
                 PLAIN_MEM_SEEN[] = nothing
             end
+            # A custom MemoryRef copier that copies a second partial Array before delegating must
+            # not erase the outer Array's pending slice range.
+            inner_mem = Memory{NestedRefElem}(undef, 2)
+            inner_mem[1] = NestedRefElem(10)
+            inner_mem[2] = NestedRefElem(reinterpret(Cstring, C_NULL))
+            outer_mem = Memory{NestedRefElem}(undef, 2)
+            outer_mem[1] = NestedRefElem(20)
+            outer_mem[2] = NestedRefElem(reinterpret(Cstring, C_NULL))
+            NESTED_REF_INNER[] = Base.wrap(Array, memoryref(inner_mem, 1), (1,))
+            try
+                copied_outer = specialized_deepcopy(Base.wrap(Array, memoryref(outer_mem, 1), (1,)))
+                @test copied_outer == NestedRefElem[NestedRefElem(20)]
+            finally
+                NESTED_REF_INNER[] = nothing
+            end
             # A partial view over a Memory whose element copier follows a pointer back to the backing Memory
-            # must mark the slot in progress first and avoid infinite recursion.
+            # must mark the slot in progress first and avoid infinite recursion (including 50,000 flat elements).
             reloc_mem = Memory{SelfRelocPtr}(undef, 2)
             reloc_addr = pointer_from_objref(reloc_mem)
             SELF_RELOC_OWNERS[reloc_addr] = reloc_mem
@@ -888,16 +945,43 @@ end
             @test SELF_RELOC_CALLS[] == 2
             @test copied_view[1].owner == pointer_from_objref(copied_view.ref.mem)
             @test copied_view.ref.mem !== reloc_mem
-            # Ordered slices covering the whole Memory remove the slot-mask entry on completion.
+            big_reloc_mem = Memory{SelfRelocPtr}(undef, 50_000)
+            big_reloc_addr = pointer_from_objref(big_reloc_mem)
+            SELF_RELOC_OWNERS[big_reloc_addr] = big_reloc_mem
+            for i in 1:50_000
+                big_reloc_mem[i] = SelfRelocPtr(big_reloc_addr)
+            end
+            big_view = Base.wrap(Array, memoryref(big_reloc_mem, 1), (1,))
+            SELF_RELOC_CALLS[] = 0
+            copied_big = nothing
+            try
+                copied_big = specialized_deepcopy(big_view)
+                big_copied_addr = pointer_from_objref(copied_big.ref.mem)
+                @test SELF_RELOC_CALLS[] == 50_000
+                @test copied_big.ref.mem !== big_reloc_mem
+                @test all(e -> e.owner == big_copied_addr, copied_big.ref.mem)
+            finally
+                delete!(SELF_RELOC_OWNERS, big_reloc_addr)
+                copied_big !== nothing && delete!(SELF_RELOC_OWNERS, pointer_from_objref(copied_big.ref.mem))
+            end
+            # Ordered, descending, and overlapping slices preserve shared Memory and clean up `_COPIED_SLOTS`.
             ordered_mem = Memory{Union{Cstring, Int}}(undef, 128)
             for i in 1:128
                 ordered_mem[i] = i
             end
             ordered_slices = [Base.wrap(Array, memoryref(ordered_mem, i), (1,)) for i in 1:128]
-            ordered_copies = IdDict{Any, Any}()
-            copied_slices = specialized_deepcopy(ordered_slices, ordered_copies)
-            @test all(i -> copied_slices[i][1] == i && copied_slices[i].ref.mem === copied_slices[1].ref.mem !== ordered_mem, 1:128)
-            @test !haskey(ordered_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            for slices in (ordered_slices, reverse(ordered_slices))
+                ordered_copies = IdDict{Any, Any}()
+                copied_slices = specialized_deepcopy(slices, ordered_copies)
+                expected_vals = [s[1] for s in slices]
+                @test all(i -> copied_slices[i][1] == expected_vals[i] && copied_slices[i].ref.mem === copied_slices[1].ref.mem !== ordered_mem, 1:128)
+                @test !haskey(ordered_copies, SpecializedDeepcopy._COPIED_SLOTS)
+            end
+            overlap_slices = [Base.wrap(Array, memoryref(ordered_mem, 1), (64,)) for _ in 1:10]
+            overlap_copies = IdDict{Any, Any}()
+            copied_overlaps = specialized_deepcopy(overlap_slices, overlap_copies)
+            @test all(s -> s == Union{Cstring, Int}[1:64...] && s.ref.mem === copied_overlaps[1].ref.mem !== ordered_mem, copied_overlaps)
+            @test !haskey(overlap_copies, SpecializedDeepcopy._COPIED_SLOTS)
         end
         @test_throws PointerCopyError(WeakRef, nothing) specialized_deepcopy(WeakRef(Owner(1.0)))
         mktemp() do _, io
@@ -1393,6 +1477,10 @@ end
         @eval Base.unsafe_convert(::Type{Ptr{LatePtrLaw}}, r::Base.RefValue{LatePtrLaw}) = Ptr{LatePtrLaw}(pointer_from_objref(r))
         after_override = Base.invokelatest(specialized_deepcopy, late_fw)
         @test after_override.ptr == C_NULL && Base.invokelatest(after_override, 2) == 6
+        # Check the actual RefValue type parameter rather than overridable `eltype(root)`.
+        custom_eltype_fw = FunctionWrapper{Int, Tuple{Int}}(CustomEltypeLaw(7))
+        copied_custom_eltype = specialized_deepcopy(custom_eltype_fw)
+        @test copied_custom_eltype.ptr == C_NULL && copied_custom_eltype(2) == custom_eltype_fw(2) == 14
         # An inline callable holding a reference back to its wrapper must be copied once when the
         # cycle visits the Ref first: unsafe_convert uses the Ref's inline address without reading `x`.
         inline_box = Any[nothing]

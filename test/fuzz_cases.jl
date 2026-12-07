@@ -257,6 +257,7 @@ function shared_arrays(rng)
     numbers .= rand(rng, n)
     addresses = SharedArray{Address}(n; pids = [1])
     fill!(addresses, Address(Ptr{Cvoid}(UInt(rand(rng, 1:1000) * 16))))
+    storage = rand(rng, 2)
     # Write to the copy, check the original, and restore the copy for the next comparison.
     function independent(x, y)
         y[1] === y[2] && y[1] == x[1] && y[1].id != x[1].id || return "the copy is not one new SharedArray with the same numbers"
@@ -271,7 +272,6 @@ function shared_arrays(rng)
         reports = String[]
         checked!(reports, (numbers, numbers); check = false, contract = independent)
         checked!(reports, (addresses, addresses); base = false, check = false, contract = nulled)
-        storage = rand(rng, 2)
         GC.@preserve storage begin
             pointers = SharedArray{Ptr{Float64}}(1; pids = [1])
             pointers[1] = pointer(storage)
@@ -349,6 +349,8 @@ end
 function pointer_array_slices(rng)
     n = rand(rng, 2:8)
     addr = Ptr{Cvoid}(UInt(rand(rng, 1:1000) * 16))
+    perm = sortperm([rand(rng) for _ in 1:n])
+    view_len = rand(rng, 1:(n - 1))
     return Case("pointer array spare capacity and slices", function ()
         reports = String[]
         # push!/pop! on Union{Cstring, Int}, Union{Ptr{Cvoid}, UInt8}, WrappedCstr
@@ -379,7 +381,6 @@ function pointer_array_slices(rng)
             for i in 1:n
                 mem[i] = i
             end
-            perm = sortperm([rand(rng) for _ in 1:n])
             slices = [Base.wrap(Array, memoryref(mem, i), (1,)) for i in perm]
             copies = IdDict{Any, Any}()
             copied_slices = specialized_deepcopy(slices, copies)
@@ -421,7 +422,6 @@ function pointer_array_slices(rng)
             for i in 1:n
                 reloc[i] = isodd(i) ? MemSelfPtr(reloc_addr) : MemSelfPtr(C_NULL)
             end
-            view_len = rand(rng, 1:(n - 1))
             part = Base.wrap(Array, memoryref(reloc, 1), (view_len,))
             copied_part = specialized_deepcopy(part)
             copied_addr = pointer_from_objref(copied_part.ref.mem)
@@ -439,10 +439,11 @@ end
 function simplevector_cycles(rng)
     n = rand(rng, 1:4)
     pos = rand(rng, 1:(n + 1))
+    vals = [rand(rng, 1:50) for _ in 1:n]
     return Case("SimpleVector cycles", function ()
         reports = String[]
         node = SvecHolder(Core.svec())
-        elems = Any[Fuzz.Bumped(rand(rng, 1:50)) for _ in 1:n]
+        elems = Any[Fuzz.Bumped(v) for v in vals]
         insert!(elems, pos, node)
         sv = Core.svec(elems...)
         node.sv = sv
@@ -453,7 +454,7 @@ function simplevector_cycles(rng)
             c_node !== node && c_node.sv === c_sv || push!(reports, "copy: SimpleVector cycle identity was not preserved")
             for i in 1:length(sv)
                 i == pos && continue
-                c_sv[i] === Fuzz.bumped(sv[i]) || push!(reports, "copy: Bumped element $i in SimpleVector did not copy once")
+                c_sv[i] === Fuzz.bumped(sv[i]) || push!(reports, "copy: Bumped element $i in SimpleVector had wrong value")
             end
         end
         empty_copies = IdDict{Any, Any}()
