@@ -44,4 +44,10 @@ end
     return body
 end
 
+if ccall(:jl_generating_output, Cint, ()) == 1
+    let
+        SpecializedDeepcopy.specialized_deepcopy(DiffCache(zeros(2)))
+    end
+end
+
 end

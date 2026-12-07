@@ -31,7 +31,7 @@ function SpecializedDeepcopy.specialized_deepcopy_internal(x::FunctionWrapper{R,
             setfield!(copied, :x, SpecializedDeepcopy._copy_value(root[], copies))
         end
         setfield!(y, :ptr, getfield(x, :ptr))
-        setfield!(y, :objptr, convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{objT}, copied)))
+        setfield!(y, :objptr, _base_ref_ptr(copied))
     else
         setfield!(y, :ptr, C_NULL)
         setfield!(y, :objptr, C_NULL)
@@ -39,12 +39,57 @@ function SpecializedDeepcopy.specialized_deepcopy_internal(x::FunctionWrapper{R,
     return y
 end
 
+# Extract T from the concrete RefValue type so `Ref{T}` is a compile-time constant instead of a
+# dynamic `apply_type(Ref, objT)` on every wrapper copy.
+_base_ref_ptr(copied::Base.RefValue{T}) where {T} = convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{T}, copied))
+
+# Cache `which(Base.unsafe_convert, ...)` per `(world, objT)` in an immutable copy-on-write
+# snapshot so hot-path copies avoid ~3 µs / 64 allocations of method-table lookup while remaining
+# thread-safe and immediately invalidated whenever any new method advances the world counter.
+mutable struct _ConversionCache
+    @atomic snapshot::Tuple{UInt, IdDict{Any, Bool}}
+end
+const _CONVERSION_CACHE = _ConversionCache((UInt(0), IdDict{Any, Bool}()))
+const _CONVERSION_LOCK = ReentrantLock()
+
+function _compute_base_conversion(::Type{T}) where {T}
+    return which(Base.unsafe_convert, Tuple{Type{Ref{T}}, Base.RefValue{T}}).module === Base &&
+           which(Base.unsafe_convert, Tuple{Type{Ptr{T}}, Base.RefValue{T}}).module === Base
+end
+
+@noinline function _base_conversion_slow(@nospecialize(objT), world::UInt)
+    ok = _compute_base_conversion(objT)
+    lock(_CONVERSION_LOCK) do
+        w, dict = @atomic _CONVERSION_CACHE.snapshot
+        if w == world
+            new_dict = copy(dict)
+            new_dict[objT] = ok
+            @atomic :release _CONVERSION_CACHE.snapshot = (world, new_dict)
+        else
+            @atomic :release _CONVERSION_CACHE.snapshot = (world, IdDict{Any, Bool}(objT => ok))
+        end
+    end
+    return ok
+end
+
 # Base's unsafe_convert(Ref{T}, root) delegates to unsafe_convert(Ptr{T}, root). Check both methods:
 # a user override at either level may read storage that is still being copied.
-function base_conversion(objT, root)
-    root isa Base.RefValue{objT} || return false
-    return which(Base.unsafe_convert, Tuple{Type{Ref{objT}}, typeof(root)}).module === Base &&
-           which(Base.unsafe_convert, Tuple{Type{Ptr{objT}}, typeof(root)}).module === Base
+function base_conversion(@nospecialize(objT), @nospecialize(root))
+    root isa Base.RefValue && eltype(root) === objT || return false
+    world = Base.get_world_counter()
+    w, dict = @atomic :acquire _CONVERSION_CACHE.snapshot
+    if w == world
+        cached = get(dict, objT, nothing)
+        cached !== nothing && return cached::Bool
+    end
+    return _base_conversion_slow(objT, world)
+end
+
+if ccall(:jl_generating_output, Cint, ()) == 1
+    let
+        specialized_deepcopy(FunctionWrapper{Float64, Tuple{Float64}}(identity))
+        @atomic :release _CONVERSION_CACHE.snapshot = (UInt(0), IdDict{Any, Bool}())
+    end
 end
 
 end

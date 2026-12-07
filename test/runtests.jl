@@ -164,6 +164,12 @@ end
 (law::PtrLaw)(n::Int) = law.gain * n
 Base.unsafe_convert(::Type{Ptr{PtrLaw}}, r::Base.RefValue{PtrLaw}) = Ptr{PtrLaw}(pointer_from_objref(r))
 
+# A callable whose unsafe_convert override is defined after an earlier copy caches base_conversion.
+struct LatePtrLaw
+    gain::Int
+end
+(law::LatePtrLaw)(n::Int) = law.gain * n
+
 # An immutable callable that its Ref stores boxed, because a constructor can leave a field unset.
 mutable struct LawGain
     wrapper::Any
@@ -1342,6 +1348,13 @@ end
         # Defer custom pointer conversion for Base.cconvert's Ref too.
         own_conversion = specialized_deepcopy(FunctionWrapper{Int, Tuple{Int}}(PtrLaw(3)))
         @test own_conversion.ptr == C_NULL && own_conversion(2) == 6
+        # Adding a new unsafe_convert override must invalidate base_conversion's world-age cache.
+        late_fw = FunctionWrapper{Int, Tuple{Int}}(LatePtrLaw(3))
+        before_override = specialized_deepcopy(late_fw)
+        @test before_override.ptr != C_NULL && before_override(2) == 6
+        @eval Base.unsafe_convert(::Type{Ptr{LatePtrLaw}}, r::Base.RefValue{LatePtrLaw}) = Ptr{LatePtrLaw}(pointer_from_objref(r))
+        after_override = Base.invokelatest(specialized_deepcopy, late_fw)
+        @test after_override.ptr == C_NULL && Base.invokelatest(after_override, 2) == 6
         # An inline callable holding a reference back to its wrapper must be copied once when the
         # cycle visits the Ref first: unsafe_convert uses the Ref's inline address without reading `x`.
         inline_box = Any[nothing]

@@ -354,4 +354,51 @@ end
 
 include("base_types.jl")
 
+if ccall(:jl_generating_output, Cint, ()) == 1
+    let
+        # Precompile common container specializations (including MTKParameters buffer types) and
+        # the code-generator helpers so first-call latency on user structs only compiles the struct
+        # itself. Keep everything local so no extra types or state persist in the module.
+        samples = (
+            Float64[1.0],
+            Float32[1.0f0],
+            Int[1],
+            Bool[true],
+            zeros(1, 1),
+            String["a"],
+            Symbol[:a],
+            Union{Missing, Float64}[missing, 1.0],
+            Union{Nothing, Vector{Float64}}[nothing, [1.0]],
+            Tuple{Float64, Union{Missing, Float64}}[(0.0, missing), (1.0, 2.0)],
+            BitVector([true, false]),
+            Ref(1),
+            Ref(1.0),
+            Ref([1.0]),
+            Core.Box(1),
+            Threads.Atomic{Int}(1),
+            Dict("a" => [1.0]),
+            Dict(:a => [1.0]),
+            Dict("a" => 1.0),
+            Dict(:a => 1.0),
+            Dict{String, Any}("a" => 1),
+            Dict{Symbol, Any}(:a => 1),
+            Dict{Vector{Int}, Vector{Float64}}([1] => [1.0]),
+            IdDict{Any, Any}(),
+            Set([:a]),
+            Base.IdSet{Int}([1]),
+            Base.IdSet{Symbol}([:a]),
+            Core.svec(1, [1.0]),
+            (a = [1.0], b = ([1], missing), c = Some{Union{Nothing, Vector{Float64}}}([1.0])),
+            Any[1, "a", [1.0]],
+            ReentrantLock(),
+            Threads.Condition(),
+        )
+        for s in samples
+            specialized_deepcopy(s)
+        end
+        # Also precompile the recursion-relation hook used during inference on user structs.
+        _copy_recursion_ends(nothing, nothing, Tuple{typeof(_copy_value), Vector{Float64}, IdDict{Any, Any}}, Tuple{typeof(_copy_value), Int, IdDict{Any, Any}})
+    end
+end
+
 end # module
