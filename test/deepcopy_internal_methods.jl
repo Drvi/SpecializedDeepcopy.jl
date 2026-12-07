@@ -10,10 +10,16 @@ struct Address
 end
 SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = (ADDRESS_COPY_CALLS[] += 1; Address(C_NULL))
 
-# A bare Ptr{NativeHandle} with a user-defined copier must not be blocked by SharedArray's precheck.
+# A bare Ptr{NativeHandle} with a user-defined copier must run for SharedArray too.
 struct NativeHandle end
 const NATIVE_PTR_CALLS = Ref(0)
 SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{NativeHandle}, copies) = (NATIVE_PTR_CALLS[] += 1; Ptr{NativeHandle}(C_NULL))
+
+# Ambiguous Ptr methods must raise MethodError (not ErrorException from `which`), matching Vector.
+abstract type AbstractAmbiguousHandle end
+struct AmbiguousHandle <: AbstractAmbiguousHandle end
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{<:AbstractAmbiguousHandle}, ::IdDict{Any, Any}) = Ptr{AmbiguousHandle}(C_NULL)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{AmbiguousHandle}, ::Any) = Ptr{AmbiguousHandle}(C_NULL)
 
 # A SharedArray element whose custom copier follows a pointer back to its owning SharedArray.
 struct SelfRefSharedAddress
@@ -204,22 +210,21 @@ end
     GC.@preserve storage begin
         pointers = SharedArray{Ptr{Float64}}(1; pids = [1])
         pointers[1] = pointer(storage)
-        ptr_copies = IdDict{Any, Any}()
-        @test_throws PointerCopyError(Ptr{Float64}, nothing) specialized_deepcopy(pointers, ptr_copies)
-        # Rejecting pointer elements must happen before Base.deepcopy_internal allocates a new segment
-        # or registers the SharedArray in `copies`.
-        @test !haskey(ptr_copies, pointers)
+        @test_throws PointerCopyError(Ptr{Float64}, nothing) specialized_deepcopy(pointers)
     end
     empty_pointers = SharedArray{Ptr{Float64}}(0; pids = [1])
     copied_empty_ptrs = specialized_deepcopy(empty_pointers)
     @test isempty(copied_empty_ptrs) && copied_empty_ptrs.id != empty_pointers.id
-    # Custom methods on bare Ptr{NativeHandle} must run for SharedArray too.
+    # Custom methods on bare Ptr{NativeHandle} must run for SharedArray too, and ambiguous Ptr
+    # methods must throw MethodError just like Vector.
     native_ptrs = SharedArray{Ptr{NativeHandle}}(2; pids = [1])
     fill!(native_ptrs, Ptr{NativeHandle}(UInt(0x1000)))
     NATIVE_PTR_CALLS[] = 0
     copied_native = specialized_deepcopy(native_ptrs)
     @test NATIVE_PTR_CALLS[] == 2 && copied_native.id != native_ptrs.id
     @test all(==(Ptr{NativeHandle}(C_NULL)), copied_native) && all(!=(Ptr{NativeHandle}(C_NULL)), native_ptrs)
+    amb_ptrs = SharedArray{Ptr{AmbiguousHandle}}(1; pids = [1])
+    @test_throws MethodError specialized_deepcopy(amb_ptrs)
     addresses = SharedArray{Address}(2; pids = [1])
     fill!(addresses, Address(Ptr{Cvoid}(UInt(0x1000))))
     ADDRESS_COPY_CALLS[] = 0

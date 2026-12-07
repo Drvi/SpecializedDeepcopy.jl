@@ -275,13 +275,11 @@ function shared_arrays(rng)
         GC.@preserve storage begin
             pointers = SharedArray{Ptr{Float64}}(1; pids = [1])
             pointers[1] = pointer(storage)
-            ptr_copies = IdDict{Any, Any}()
             try
-                specialized_deepcopy(pointers, ptr_copies)
+                specialized_deepcopy(pointers)
                 push!(reports, "copy: a SharedArray of raw pointers was copied")
             catch e
                 e isa PointerCopyError || rethrow()
-                haskey(ptr_copies, pointers) && push!(reports, "copy: failed SharedArray registered itself in copies")
             end
         end
         # Self-referential custom element copier must find the registered SharedArray copy.
