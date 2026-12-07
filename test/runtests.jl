@@ -177,6 +177,76 @@ struct BoxedLaw
 end
 (law::BoxedLaw)(n::Int) = law.state.gain * n
 
+# An immutable callable stored inline in its Ref while holding a reference back to its wrapper,
+# with a custom copy method that counts calls to verify cycles copy it once.
+const INLINE_REF_LAW_CALLS = Ref(0)
+struct InlineRefLaw
+    box::Vector{Any}
+    gain::Int
+end
+(law::InlineRefLaw)(n::Int) = law.gain * n
+function SpecializedDeepcopy.specialized_deepcopy_internal(law::InlineRefLaw, copies)
+    INLINE_REF_LAW_CALLS[] += 1
+    return InlineRefLaw(specialized_deepcopy_internal(law.box, copies), law.gain)
+end
+
+# A SimpleVector cycle through a mutable node paired with a counting custom-method element.
+mutable struct SvecNode
+    sv::Core.SimpleVector
+end
+const SVEC_TAG_CALLS = Ref(0)
+struct SvecTag
+    id::Union{Int, Float64}
+end
+SpecializedDeepcopy.specialized_deepcopy_internal(t::SvecTag, copies) = (SVEC_TAG_CALLS[] += 1; SvecTag(SVEC_TAG_CALLS[]))
+
+# An inline pointer-free struct holding a pointer-containing Union, to test Array spare capacity.
+struct WrappedCstring
+    value::Union{Cstring, Int}
+end
+
+# A struct holding a raw pointer whose Memory{ClearedHandle} has a custom ownership copier.
+struct ClearedHandle
+    address::Ptr{Cvoid}
+end
+const CLEARED_HANDLE_MEM_CALLS = Ref(0)
+@static if isdefined(Base, :Memory)
+    function SpecializedDeepcopy.specialized_deepcopy_internal(x::Memory{ClearedHandle}, copies)
+        haskey(copies, x) && return copies[x]::Memory{ClearedHandle}
+        CLEARED_HANDLE_MEM_CALLS[] += 1
+        y = Memory{ClearedHandle}(undef, length(x))
+        copies[x] = y
+        fill!(y, ClearedHandle(C_NULL))
+        return y
+    end
+end
+
+# A pointer element whose custom copier follows the pointer back to its backing Memory.
+struct SelfRelocPtr
+    owner::Ptr{Cvoid}
+end
+const SELF_RELOC_OWNERS = Dict{Ptr{Cvoid}, Any}()
+const SELF_RELOC_CALLS = Ref(0)
+function SpecializedDeepcopy.specialized_deepcopy_internal(x::SelfRelocPtr, copies)
+    SELF_RELOC_CALLS[] += 1
+    owner = get(SELF_RELOC_OWNERS, x.owner, nothing)
+    owner === nothing && return SelfRelocPtr(C_NULL)
+    copied_owner = specialized_deepcopy_internal(owner, copies)
+    addr = pointer_from_objref(copied_owner)
+    SELF_RELOC_OWNERS[addr] = copied_owner
+    return SelfRelocPtr(addr)
+end
+
+# A user type with a custom method on Type{CustomTypeTag} to verify 1-arg and 2-arg parity.
+struct CustomTypeTag end
+const CUSTOM_TYPE_TAG_CALLS = Ref(0)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Type{CustomTypeTag}, copies) = (CUSTOM_TYPE_TAG_CALLS[] += 1; CustomTypeTag)
+
+# Struct holding a Union of Nothing and non-isbits inline Tagged (must not bypass Tagged's method).
+struct OptionalTagged
+    tag::Union{Nothing, Tagged}
+end
+
 # Reserve this type family for the inference test to avoid earlier cached specializations.
 mutable struct Layer{T}
     value::T
@@ -422,6 +492,18 @@ end
 
         zero_dimensional = fill(Owner(1.0))
         @test specialized_deepcopy(zero_dimensional)[].id == 1.0
+        zero_plain = fill(3.0)
+        copied_zero, again_zero = specialized_deepcopy((zero_plain, zero_plain))
+        @test copied_zero === again_zero !== zero_plain && copied_zero[] == 3.0
+        copied_zero[] = 4.0
+        @test zero_plain[] == 3.0
+
+        # Plain isbitsunion arrays take the direct copy path and preserve missing/values and aliases.
+        union_values = Union{Missing, Float64}[missing, 1.5, missing, 2.5]
+        copied_union, again_union = specialized_deepcopy((union_values, union_values))
+        @test copied_union === again_union !== union_values && isequal(copied_union, union_values)
+        copied_union[2] = 9.0
+        @test union_values[2] == 1.5
 
         # An empty comprehension has the element type Union{}.
         no_elements = [x for x in ()]
@@ -444,6 +526,26 @@ end
 
         set = specialized_deepcopy(Base.IdSet{Owner}([owner]))
         @test only(set) in set && !(owner in set)
+        # Plain and Symbol IdSets preserve membership after deletion and copy independently.
+        for s in (Base.IdSet{Int}([1, 2, 3]), Base.IdSet{Symbol}([:a, :b, :c]), Base.IdSet{Union{Nothing, Int}}([nothing, 1, 2]))
+            delete!(s, first(s))
+            copied, again = specialized_deepcopy((s, s))
+            @test copied === again !== s && copied == s && all(k -> k in copied, s)
+            empty!(copied)
+            @test !isempty(s)
+        end
+        # Empty unsettled Dicts do not register a post-copy check.
+        empty_copies = IdDict{Any, Any}()
+        empty_mut = Dict{Owner, Int}()
+        copied_empty = specialized_deepcopy(empty_mut, empty_copies)
+        @test copied_empty !== empty_mut && isempty(copied_empty) && !haskey(empty_copies, SpecializedDeepcopy._REBUILT_TABLES)
+        # Dicts and IdDicts with plain isbitsunion keys/values copy directly.
+        union_dict = Dict{Union{Nothing, Int}, Union{Missing, Float64}}(nothing => missing, 1 => 2.5)
+        copied_ud = specialized_deepcopy(union_dict)
+        @test copied_ud !== union_dict && isequal(copied_ud, union_dict)
+        union_iddict = IdDict{Union{Nothing, Int}, Union{Missing, Float64}}(nothing => missing, 1 => 2.5)
+        copied_uid = specialized_deepcopy(union_iddict)
+        @test copied_uid !== union_iddict && isequal(copied_uid, union_iddict)
 
         copied_set = specialized_deepcopy(Set([owner]))
         @test only(copied_set) in copied_set
@@ -657,6 +759,102 @@ end
         @test specialized_deepcopy(maybe) == maybe && typeof(specialized_deepcopy(maybe)) === typeof(maybe)
         maybe[2] = address
         @test_throws PointerCopyError(Ptr{Cvoid}, nothing) specialized_deepcopy(maybe)
+        # Spare capacity and popped slots in an Array whose element type can hold a raw pointer must
+        # not trigger false PointerCopyErrors, while live elements and directly reachable Memory still do.
+        for (U, live_val, alt_val, ptr_val, err_type) in (
+                (Union{Cstring, Int}, 1, 2, reinterpret(Cstring, C_NULL), Cstring),
+                (Union{Ptr{Cvoid}, UInt8}, 0x01, 0x02, address, Ptr{Cvoid}),
+                (WrappedCstring, WrappedCstring(1), WrappedCstring(2), WrappedCstring(reinterpret(Cstring, C_NULL)), Cstring))
+            pushed = U[]
+            push!(pushed, live_val)
+            copied = specialized_deepcopy(pushed)
+            @test copied == pushed && copied !== pushed && specialized_deepcopy(copied) == pushed
+            push!(pushed, ptr_val)
+            @test_throws PointerCopyError(err_type, nothing) specialized_deepcopy(pushed)
+            pop!(pushed)
+            @test specialized_deepcopy(pushed) == U[live_val]
+            reshaped = reshape(pushed, 1, 1)
+            copied_v, copied_r = specialized_deepcopy((pushed, reshaped))
+            copied_v[1] = alt_val
+            orig_shares = reshaped isa Array ? (isdefined(Base, :Memory) && pushed.ref.mem === reshaped.ref.mem) : true
+            @test (copied_r[1, 1] == alt_val) == orig_shares && pushed[1] == live_val
+            @static if isdefined(Base, :Memory)
+                wrapped = Base.wrap(Array, pushed.ref, (1,))
+                cw_v, cw_r = specialized_deepcopy((pushed, wrapped))
+                @test cw_v.ref.mem === cw_r.ref.mem !== pushed.ref.mem
+                cw_v[1] = alt_val
+                @test cw_r[1] == alt_val && pushed[1] == live_val
+            end
+        end
+        popped_ptr = Union{Nothing, Ptr{Cvoid}}[address]
+        pop!(popped_ptr)
+        @test isempty(specialized_deepcopy(popped_ptr))
+        popped_handle = [Handle(address)]
+        pop!(popped_handle)
+        @test isempty(specialized_deepcopy(popped_handle))
+        @static if isdefined(Base, :Memory)
+            # Shared backing Memory slices and direct Memory references still copy every reachable slot.
+            mem = Memory{Union{Cstring, Int}}(undef, 2)
+            mem[1], mem[2] = 10, 20
+            seg1 = Base.wrap(Array, memoryref(mem, 1), (1,))
+            seg2 = Base.wrap(Array, memoryref(mem, 2), (1,))
+            for value in ((seg1, seg2), (seg2, seg1))
+                c1, c2 = specialized_deepcopy(value)
+                @test c1.ref.mem === c2.ref.mem !== mem
+                @test (value[1] === seg1 ? (c1[1], c2[1]) : (c2[1], c1[1])) == (10, 20)
+            end
+            for value in ((seg1, mem), (mem, seg1))
+                copied = specialized_deepcopy(value)
+                c_seg, c_mem = value[1] === seg1 ? copied : reverse(copied)
+                @test c_seg.ref.mem === c_mem !== mem && c_mem[1] == 10 && c_mem[2] == 20
+            end
+            # Sequential calls sharing `copies` also complete remaining slots when Memory is reached later.
+            shared_copies = IdDict{Any, Any}()
+            c_seg = specialized_deepcopy(seg1, shared_copies)
+            c_mem = specialized_deepcopy(mem, shared_copies)
+            @test c_seg.ref.mem === c_mem !== mem && c_mem[1] == 10 && c_mem[2] == 20
+            # A hidden pointer slot is ignored when only `seg1` is copied, but rejected when `mem` is reached.
+            mem_hidden_ptr = Memory{Union{Cstring, Int}}(undef, 2)
+            mem_hidden_ptr[1] = 10
+            mem_hidden_ptr[2] = reinterpret(Cstring, C_NULL)
+            vis_only = Base.wrap(Array, memoryref(mem_hidden_ptr, 1), (1,))
+            @test specialized_deepcopy(vis_only) == Union{Cstring, Int}[10]
+            @test_throws PointerCopyError(Cstring, nothing) specialized_deepcopy((vis_only, mem_hidden_ptr))
+            @test_throws PointerCopyError(Cstring, nothing) specialized_deepcopy((mem_hidden_ptr, vis_only))
+            # A custom copier on Memory{ClearedHandle} must run for both exact-capacity and spare-capacity Vectors.
+            CLEARED_HANDLE_MEM_CALLS[] = 0
+            exact_handles = [ClearedHandle(address)]
+            copied_exact = specialized_deepcopy(exact_handles)
+            @test CLEARED_HANDLE_MEM_CALLS[] == 1 && copied_exact[1].address == C_NULL
+            pushed_handles = ClearedHandle[]
+            push!(pushed_handles, ClearedHandle(address))
+            @test length(pushed_handles) < length(pushed_handles.ref.mem)
+            copied_pushed = specialized_deepcopy(pushed_handles)
+            @test CLEARED_HANDLE_MEM_CALLS[] == 2 && copied_pushed[1].address == C_NULL
+            # A partial view over a Memory whose element copier follows a pointer back to the backing Memory
+            # must mark the slot in progress first and avoid infinite recursion.
+            reloc_mem = Memory{SelfRelocPtr}(undef, 2)
+            reloc_addr = pointer_from_objref(reloc_mem)
+            SELF_RELOC_OWNERS[reloc_addr] = reloc_mem
+            reloc_mem[1] = SelfRelocPtr(reloc_addr)
+            reloc_mem[2] = SelfRelocPtr(C_NULL)
+            reloc_view = Base.wrap(Array, memoryref(reloc_mem, 1), (1,))
+            SELF_RELOC_CALLS[] = 0
+            copied_view = specialized_deepcopy(reloc_view)
+            @test SELF_RELOC_CALLS[] == 2
+            @test copied_view[1].owner == pointer_from_objref(copied_view.ref.mem)
+            @test copied_view.ref.mem !== reloc_mem
+            # Ordered slices covering the whole Memory clear the slot mask on completion.
+            ordered_mem = Memory{Union{Cstring, Int}}(undef, 128)
+            for i in 1:128
+                ordered_mem[i] = i
+            end
+            ordered_slices = [Base.wrap(Array, memoryref(ordered_mem, i), (1,)) for i in 1:128]
+            ordered_copies = IdDict{Any, Any}()
+            copied_slices = specialized_deepcopy(ordered_slices, ordered_copies)
+            @test all(i -> copied_slices[i][1] == i && copied_slices[i].ref.mem === copied_slices[1].ref.mem !== ordered_mem, 1:128)
+            @test isempty(ordered_copies[SpecializedDeepcopy._COPIED_SLOTS].masks)
+        end
         @test_throws PointerCopyError(WeakRef, nothing) specialized_deepcopy(WeakRef(Owner(1.0)))
         mktemp() do _, io
             @test_throws PointerCopyError(IOStream, :handle) specialized_deepcopy(io)
@@ -700,6 +898,18 @@ end
         @test specialized_deepcopy(Some(tag)).value.value == 4 && only(specialized_deepcopy([tag])).value == 4
         @test specialized_deepcopy(Dict(1 => tag))[1].value == 4
         @test specialized_deepcopy(LateTagged(1, tag)).tag.value == 3
+        # Non-isbits inline structs inside Unions (where Base.isbitsunion is true) must still run their copy method.
+        opt_tags = Union{Nothing, Tagged}[tag, nothing]
+        copied_opt_tags = specialized_deepcopy(opt_tags)
+        @test copied_opt_tags[1] == Tagged(4) && copied_opt_tags[2] === nothing
+        @test specialized_deepcopy(OptionalTagged(tag)).tag == Tagged(4)
+        @test specialized_deepcopy(OptionalTagged(nothing)).tag === nothing
+        @test specialized_deepcopy(Dict{Int, Union{Nothing, Tagged}}(1 => tag, 2 => nothing))[1] == Tagged(4)
+        @test Tagged(4) in specialized_deepcopy(Base.IdSet{Union{Nothing, Tagged}}([tag, nothing]))
+        # Custom methods on Type{T} must run identically for 1-arg and 2-arg specialized_deepcopy.
+        CUSTOM_TYPE_TAG_CALLS[] = 0
+        @test specialized_deepcopy(CustomTypeTag) === CustomTypeTag && CUSTOM_TYPE_TAG_CALLS[] == 1
+        @test specialized_deepcopy(CustomTypeTag, IdDict{Any, Any}()) === CustomTypeTag && CUSTOM_TYPE_TAG_CALLS[] == 2
     end
 
     @testset "closures" begin
@@ -868,6 +1078,14 @@ end
             T = C{AbstractVector{Int}, Vector{Int}}
             wrong = fieldcount(T) == 4 ? T(WrongVector([1, 2]), [3, 4], W(), true) : T(WrongVector([1, 2]), [3, 4], W())
             @test_throws TypeError specialized_deepcopy(wrong)
+        end
+        # Concrete Union array fields exceeding Julia's 4-way inference split limit still infer cleanly.
+        FiveArrays = Union{Vector{Float64}, Vector{Float32}, Vector{Int}, Matrix{Float64}, Matrix{Float32}}
+        for C in (DiffCache, FixedSizeDiffCache)
+            T = C{FiveArrays, Vector{Float64}}
+            u_cache = fieldcount(T) == 4 ? T([1.0, 2.0], [3.0, 4.0], W(), true) : T([1.0, 2.0], [3.0, 4.0], W())
+            copied_u = @inferred specialized_deepcopy(u_cache)
+            @test typeof(copied_u) === T && copied_u.du == u_cache.du && copied_u.du !== u_cache.du
         end
     end
 
@@ -1124,6 +1342,18 @@ end
         # Defer custom pointer conversion for Base.cconvert's Ref too.
         own_conversion = specialized_deepcopy(FunctionWrapper{Int, Tuple{Int}}(PtrLaw(3)))
         @test own_conversion.ptr == C_NULL && own_conversion(2) == 6
+        # An inline callable holding a reference back to its wrapper must be copied once when the
+        # cycle visits the Ref first: unsafe_convert uses the Ref's inline address without reading `x`.
+        inline_box = Any[nothing]
+        inline_fw = FunctionWrapper{Int, Tuple{Int}}(InlineRefLaw(inline_box, 3))
+        inline_box[1] = inline_fw
+        @test Base.allocatedinline(InlineRefLaw)
+        INLINE_REF_LAW_CALLS[] = 0
+        copied_ref, copied_fw = specialized_deepcopy((inline_fw.obj, inline_fw))
+        @test INLINE_REF_LAW_CALLS[] == 1
+        @test copied_fw.obj === copied_ref && copied_ref[].box[1] === copied_fw && copied_fw !== inline_fw
+        GC.gc()
+        @test copied_fw(2) == 6 && copied_fw.objptr == convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{InlineRefLaw}, copied_ref))
 
         # Rebuild indexes derived from copied object identities.
         owners = [Owner(1.0), Owner(2.0)]
@@ -1223,6 +1453,29 @@ end
         vector = Core.svec(1, [2.0])
         copied, again = specialized_deepcopy((vector, vector))
         @test copied === again !== vector && copied[1] == 1 && copied[2] == [2.0] && copied[2] !== vector[2]
+        # Empty SimpleVector singleton stays untouched without populating `copies`.
+        svec_copies = IdDict{Any, Any}()
+        @test specialized_deepcopy(Core.svec(), svec_copies) === Core.svec() && isempty(svec_copies)
+        # Cycles through a SimpleVector reuse the recursive copy instead of copying trailing elements
+        # a second time or splitting identity.
+        svec_node = SvecNode(Core.svec())
+        cyclic_sv = Core.svec(svec_node, SvecTag(0))
+        svec_node.sv = cyclic_sv
+        SVEC_TAG_CALLS[] = 0
+        copied_sv = specialized_deepcopy(cyclic_sv)
+        @test SVEC_TAG_CALLS[] == 1 && copied_sv === copied_sv[1].sv && copied_sv[2] === copied_sv[1].sv[2]
+        svec_node2 = SvecNode(Core.svec())
+        cyclic_sv2 = Core.svec(SvecTag(0), svec_node2)
+        svec_node2.sv = cyclic_sv2
+        copied_sv2 = specialized_deepcopy(cyclic_sv2)
+        @test copied_sv2 === copied_sv2[2].sv && copied_sv2[1] === copied_sv2[2].sv[1]
+
+        # Top-level 1-arg copies of plain values and Symbols avoid allocating `copies`.
+        allocs_1arg(v::T) where {T} = (specialized_deepcopy(v); @allocated specialized_deepcopy(v))
+        for val in (42, (1.0, 2.0), :sym)
+            @test specialized_deepcopy(val) === val
+            @test allocs_1arg(val) == 0
+        end
 
         # Const fields go through `jl_set_nth_field`.
         fixed = Fixed(1, 2, [3.0])

@@ -13,7 +13,8 @@ using SpecializedDeepcopy: SpecializedDeepcopy, specialized_deepcopy
 # `ptr` to C_NULL uses FunctionWrappers' reinit_wrapper path, which rebuilds both pointers without
 # synchronization.
 function SpecializedDeepcopy.specialized_deepcopy_internal(x::FunctionWrapper{R, A}, copies) where {R, A}
-    haskey(copies, x) && return copies[x]::FunctionWrapper{R, A}
+    cached = get(copies, x, SpecializedDeepcopy._NOT_FOUND)
+    cached !== SpecializedDeepcopy._NOT_FOUND && return cached::FunctionWrapper{R, A}
     y = ccall(:jl_new_struct_uninit, Any, (Any,), FunctionWrapper{R, A})::FunctionWrapper{R, A}
     copies[x] = y
     root = getfield(x, :obj)
@@ -21,11 +22,14 @@ function SpecializedDeepcopy.specialized_deepcopy_internal(x::FunctionWrapper{R,
     copied = SpecializedDeepcopy._copy_value(root, copies)::typeof(root)
     setfield!(y, :obj, copied)
     setfield!(y, :objT, objT)
-    # A cycle may reach an unfinished Ref. Mutable callables already have memoized copies; inline
-    # callables use the Ref's stable storage. Defer boxed immutables: filling the Ref now would create
-    # a box that the outer Ref copy later replaces.
+    # A cycle may reach an unfinished Ref. Mutable callables already have memoized copies, so fill
+    # the Ref before unsafe_convert reads it. Inline callables use the Ref's stable inline storage
+    # directly (unsafe_convert does not read copied.x), so let the outer Ref copy populate it once.
+    # Defer boxed immutables: filling the Ref now would create a box that the outer Ref copy later replaces.
     if base_conversion(objT, root) && (isdefined(copied, :x) || ismutabletype(objT) || Base.allocatedinline(objT))
-        isdefined(copied, :x) || setfield!(copied, :x, SpecializedDeepcopy._copy_value(root[], copies))
+        if !isdefined(copied, :x) && ismutabletype(objT)
+            setfield!(copied, :x, SpecializedDeepcopy._copy_value(root[], copies))
+        end
         setfield!(y, :ptr, getfield(x, :ptr))
         setfield!(y, :objptr, convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{objT}, copied)))
     else

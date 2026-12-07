@@ -4,10 +4,26 @@ using LinearAlgebra: lu
 
 # A SharedArray element type that holds a raw pointer. The copy does not own the target, so the method
 # gives it a null pointer.
+const ADDRESS_COPY_CALLS = Ref(0)
 struct Address
     pointer::Ptr{Cvoid}
 end
-SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = Address(C_NULL)
+SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = (ADDRESS_COPY_CALLS[] += 1; Address(C_NULL))
+
+# A SharedArray element whose custom copier follows a pointer back to its owning SharedArray.
+struct SelfRefSharedAddress
+    owner::Ptr{Cvoid}
+end
+const SHARED_SELF_OWNERS = Dict{Ptr{Cvoid}, Any}()
+const SHARED_SELF_CALLS = Ref(0)
+function SpecializedDeepcopy.specialized_deepcopy_internal(x::SelfRefSharedAddress, copies)
+    SHARED_SELF_CALLS[] += 1
+    owner = SHARED_SELF_OWNERS[x.owner]
+    copied_owner = specialized_deepcopy_internal(owner, copies)
+    addr = pointer_from_objref(copied_owner)
+    SHARED_SELF_OWNERS[addr] = copied_owner
+    return SelfRefSharedAddress(addr)
+end
 
 # Base and the standard libraries define Base.deepcopy_internal for some of their types. The package
 # copies each of those types as Base.deepcopy does, with a method of its own or by calling Base's.
@@ -183,13 +199,33 @@ SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = Address(
     GC.@preserve storage begin
         pointers = SharedArray{Ptr{Float64}}(1; pids = [1])
         pointers[1] = pointer(storage)
-        @test_throws PointerCopyError(Ptr{Float64}, nothing) specialized_deepcopy(pointers)
+        ptr_copies = IdDict{Any, Any}()
+        @test_throws PointerCopyError(Ptr{Float64}, nothing) specialized_deepcopy(pointers, ptr_copies)
+        # Rejecting pointer elements must happen before Base.deepcopy_internal allocates a new segment
+        # or registers the SharedArray in `copies`.
+        @test !haskey(ptr_copies, pointers)
     end
+    empty_pointers = SharedArray{Ptr{Float64}}(0; pids = [1])
+    copied_empty_ptrs = specialized_deepcopy(empty_pointers)
+    @test isempty(copied_empty_ptrs) && copied_empty_ptrs.id != empty_pointers.id
     addresses = SharedArray{Address}(2; pids = [1])
     fill!(addresses, Address(Ptr{Cvoid}(UInt(0x1000))))
+    ADDRESS_COPY_CALLS[] = 0
     copied, again = specialized_deepcopy((addresses, addresses))
+    @test ADDRESS_COPY_CALLS[] == length(addresses)
     @test copied === again && copied.id != addresses.id
     @test all(a -> a.pointer == C_NULL, copied) && all(a -> a.pointer != C_NULL, addresses)
+    # A custom element copier that follows a pointer back to its owning SharedArray must find the
+    # registered copy instead of recursing infinitely.
+    self_shared = SharedArray{SelfRefSharedAddress}(1; pids = [1])
+    self_addr = pointer_from_objref(self_shared)
+    SHARED_SELF_OWNERS[self_addr] = self_shared
+    self_shared[1] = SelfRefSharedAddress(self_addr)
+    SHARED_SELF_CALLS[] = 0
+    copied_self_shared = specialized_deepcopy(self_shared)
+    @test SHARED_SELF_CALLS[] == 1
+    @test copied_self_shared.id != self_shared.id
+    @test copied_self_shared[1].owner == pointer_from_objref(copied_self_shared)
     # A worker that writes into the copy changes the copy, not the original.
     code = """
         using Distributed

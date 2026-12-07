@@ -39,11 +39,18 @@ Julia 1.11, refilling a copied `Dict` after the copy when the hash or the equali
 during the copy, resetting PreallocationTools workspaces, and the custom-method rules of
 [`specialized_deepcopy_internal`](@ref).
 """
-function specialized_deepcopy(x, copies::IdDict{Any, Any} = IdDict{Any, Any}())
+function specialized_deepcopy(x::T) where {T}
+    (_plain(T) || T === Symbol) && return x
+    return specialized_deepcopy(x, IdDict{Any, Any}())
+end
+function specialized_deepcopy(x, copies::IdDict{Any, Any})
     y = _copy_value(x, copies)::typeof(x)
     _check_tables!(copies)
     return y
 end
+
+struct _NotFound end
+const _NOT_FOUND = _NotFound()
 
 """
     specialized_deepcopy_internal(x, copies::IdDict{Any,Any})
@@ -150,6 +157,12 @@ _is_raw_pointer(@nospecialize(T)) = T !== Union{} && T <: RawPointer
 
 # The bits of a plain value are a complete copy of it.
 _is_plain(@nospecialize(T)) = isbitstype(T) && !_holds_raw_pointer(T)
+# A Union whose every member is plain only ever holds plain values, so every runtime value bypasses
+# custom methods and copies unchanged. Checking each member with `_is_plain` (rather than
+# `Base.isbitsunion`) ensures non-isbits inline structs (e.g. a struct with a Union field) still
+# invoke custom copy methods.
+_is_plain_union(@nospecialize(T)) = T isa Union && all(_is_plain, Base.uniontypes(T))
+_is_plain_or_plain_union(@nospecialize(T)) = _is_plain(T) || _is_plain_union(T)
 function _holds_raw_pointer(@nospecialize(T))
     T === Union{} && return false
     T isa Union && return any(_holds_raw_pointer, Base.uniontypes(T))
@@ -167,6 +180,7 @@ end
 
 # Emit a literal Bool for each type so inference can resolve the branch.
 @generated _plain(::Type{T}) where {T} = _is_plain(T)
+@generated _plain_or_plain_union(::Type{T}) where {T} = _is_plain_or_plain_union(T)
 
 # Only constructor-omitted trailing fields need a definedness check. Non-atomic bits types and
 # isbits unions are always readable. Keep the check for all atomic fields: some layouts are boxed.
@@ -221,17 +235,24 @@ end
 # Split finite declared unions and tuples into concrete calls. This handles tuple covariance and
 # avoids inference's union-splitting recursion limit, notably before Julia 1.13. A field such as
 # next::Union{Nothing, Node} must retain its recursive call under --trim.
-function _copy_expr(v::Symbol, @nospecialize(F))
-    copy = :(_copy_value($v, copies))
-    isconcretetype(F) && return copy
+# Each branch asserts its concrete type directly (and returns plain values unchanged), avoiding an
+# outer `::typeof(v)` whose non-concrete Type union would box isbits union members at runtime.
+# Passing `use` places a sink (such as `y[i] = rhs` or `setfield!`) inside each typed branch so
+# inference does not merge back into a Union phi node and re-check `isa` or re-box plain members.
+function _copy_with_expr(use, v::Symbol, @nospecialize(F))
+    _is_plain_or_plain_union(F) && return use(v)
+    fn = GlobalRef(SpecializedDeepcopy, :_copy_value)
+    isconcretetype(F) && return use(:($fn($v, copies)::$F))
     types = _concrete_types(F)
-    types === nothing && return copy
+    types === nothing && return use(:($fn($v, copies)::typeof($v)))
     split = :(throw(TypeError(:specialized_deepcopy, "declared type", $F, $v)))
     for U in reverse(types)
-        split = :($v isa $U ? $copy : $split)
+        rhs = _is_plain(U) ? v : :($fn($v, copies)::$U)
+        split = :($v isa $U ? $(use(rhs)) : $split)
     end
     return split
 end
+_copy_expr(v::Symbol, @nospecialize(F)) = _copy_with_expr(identity, v, F)
 
 # Write fields directly, as Base.deepcopy does; constructors and their checks do not run.
 function _copy_by_fields_expr(T::DataType)
@@ -256,31 +277,44 @@ _order(T::DataType, i::Int) = Base.isfieldatomic(T, i) ? (QuoteNode(:sequentiall
 function _mutable_copy_expr(T::DataType)
     # n_uninitialized counts trailing fields that some constructor leaves unset.
     initialized = fieldcount(T) - T.name.n_uninitialized
-    # Seed required fields with original values: the interpreter rejects `new` with fewer arguments.
-    # Register the shell before recursing, then replace non-plain fields with their copies. A cycle
-    # may observe original values in required fields not yet replaced, or unset optional fields.
-    placeholders = [:(getfield(x, $i, $(_order(T, i)...))) for i in 1:initialized]
+    # Load required fields once to seed `new` (the interpreter rejects `new` with fewer arguments),
+    # then reuse those locals when copying non-plain fields. Register the shell before recursing. A
+    # cycle may observe original values in required fields not yet replaced, or unset optional fields.
     body = Expr(:block,
-        :(haskey(copies, x) && return copies[x]::$T),
+        :(cached = get(copies, x, _NOT_FOUND)),
+        :(cached !== _NOT_FOUND && return cached::$T),
+    )
+    placeholders = Symbol[]
+    for i in 1:initialized
+        v = Symbol(:v, i)
+        push!(body.args, :($v = getfield(x, $i, $(_order(T, i)...))))
+        push!(placeholders, v)
+    end
+    push!(body.args,
         :(y = $(Expr(:new, T, placeholders...))),
         :(copies[x] = y),
     )
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
-        # A field of type `Union{}` never holds a value.
-        (F === Union{} || (i <= initialized && _is_plain(F))) && continue
+        # A field of type `Union{}` never holds a value; required plain (or plain-union) fields are
+        # already copied in `y`.
+        (F === Union{} || (i <= initialized && _is_plain_or_plain_union(F))) && continue
         order = _order(T, i)
-        v, c = Symbol(:v, i), Symbol(:c, i)
+        v = Symbol(:v, i)
         # setfield! rejects const fields; use Base.deepcopy's runtime setter to initialize them.
-        set = if isconst(T, i)
-            :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), y, $(i - 1), $c))
+        setter = if isconst(T, i)
+            rhs -> :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), y, $(i - 1), $rhs))
         else
-            :(setfield!(y, $i, $c, $(order...)))
+            rhs -> :(setfield!(y, $i, $rhs, $(order...)))
         end
-        step = quote
-            $v = getfield(x, $i, $(order...))
-            $c = $(_copies_bits(T, i) ? v : _copy_expr(v, F))::typeof($v)
-            $set
+        step = if i <= initialized
+            _copy_with_expr(setter, v, F)
+        else
+            assign = _copies_bits(T, i) ? setter(v) : _copy_with_expr(setter, v, F)
+            quote
+                $v = getfield(x, $i, $(order...))
+                $assign
+            end
         end
         if _may_be_undefined(T, i)
             step = :(if isdefined(x, $i, $(order...)); $step; end)
@@ -307,7 +341,7 @@ function _immutable_copy_expr(T::DataType)
         end
         v, c = Symbol(:v, i), Symbol(:c, i)
         copy = _copies_bits(T, i) ? v : _copy_expr(v, fieldtype(T, i))
-        push!(body.args, :($v = getfield(x, $i)), :($c = $copy::typeof($v)))
+        push!(body.args, :($v = getfield(x, $i)), :($c = $copy))
         push!(copied, c)
     end
     push!(body.args, :(return $(_construct_expr(T, copied))))

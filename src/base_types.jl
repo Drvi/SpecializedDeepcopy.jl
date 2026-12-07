@@ -20,19 +20,31 @@ end
 # Reset the wait queue and copy the lock. get! preserves a condition copy registered by a cycle
 # through the lock, keeping repeated conditions on one copied queue.
 function specialized_deepcopy_internal(x::Base.GenericCondition, copies)
-    haskey(copies, x) && return copies[x]::typeof(x)
+    cached = get(copies, x, _NOT_FOUND)
+    cached !== _NOT_FOUND && return cached::typeof(x)
     y = typeof(x)(_copy_value(getfield(x, :lock), copies))
     return get!(copies, x, y)::typeof(x)
 end
 
 specialized_deepcopy_internal(x::Type, copies) = x
 
-# SimpleVector stores its elements outside its fields.
+# SimpleVector stores its elements outside its fields. Because a SimpleVector is immutable, it
+# cannot be registered before its elements are copied; check `copies` after each element so a cycle
+# through a mutable element reuses the copy registered by the recursive call instead of duplicating
+# remaining elements and overwriting `copies[x]`.
 function specialized_deepcopy_internal(x::Core.SimpleVector, copies)
-    haskey(copies, x) && return copies[x]::Core.SimpleVector
-    y = Core.svec(Any[_copy_value(xi, copies)::typeof(xi) for xi in x]...)
-    copies[x] = y
-    return y
+    x === Core.svec() && return x
+    cached = get(copies, x, _NOT_FOUND)
+    cached !== _NOT_FOUND && return cached::Core.SimpleVector
+    elems = Vector{Any}(undef, length(x))
+    for i in eachindex(elems)
+        xi = x[i]
+        elems[i] = _copy_value(xi, copies)::typeof(xi)
+        cached = get(copies, x, _NOT_FOUND)
+        cached !== _NOT_FOUND && return cached::Core.SimpleVector
+    end
+    y = Core.svec(elems...)
+    return get!(copies, x, y)::Core.SimpleVector
 end
 
 # Field reconstruction would bypass the garbage collector's WeakRef registration.
@@ -51,9 +63,17 @@ function _stable_hash(@nospecialize(K))
 end
 @generated _stable(::Type{K}) where {K} = _stable_hash(K)
 
+# Plain values, Symbols, and Unions of them copy as themselves with unchanged identity and hash.
+function _identity_copied(@nospecialize(K))
+    (_is_plain(K) || K === Symbol) && return true
+    return K isa Union && all(_identity_copied, Base.uniontypes(K))
+end
+@generated _unchanged_key(::Type{K}) where {K} = _identity_copied(K)
+
 function specialized_deepcopy_internal(x::D, copies) where {D <: Union{Dict, IdDict}}
-    haskey(copies, x) && return copies[x]::D
-    if _plain(keytype(D)) && _plain(valtype(D))
+    cached = get(copies, x, _NOT_FOUND)
+    cached !== _NOT_FOUND && return cached::D
+    if _plain_or_plain_union(keytype(D)) && _plain_or_plain_union(valtype(D))
         y = copy(x)
         copies[x] = y
         return y
@@ -65,8 +85,10 @@ function specialized_deepcopy_internal(x::D, copies) where {D <: Union{Dict, IdD
     end
     y = empty(x)
     copies[x] = y
+    isempty(x) && return y
+    sizehint!(y, length(x))
     if D <: Dict && !_settled(keytype(D))
-        entries = sizehint!(Pair{keytype(D), valtype(D)}[], length(x))
+        entries = Vector{Pair{keytype(D), valtype(D)}}(undef, length(x))
         _copy_entries!(y, x, copies, entries)
         _check_later!(copies, y, entries)
     else
@@ -112,8 +134,18 @@ end
 # Refill the table from its copied entries unless it holds exactly them: as many entries, each key
 # found with its own value. Return whether it refilled the table.
 function _check_table!(table::Dict, entries)
-    length(table) == length(entries) && all(((k, v),) -> haskey(table, k) && table[k] === v, entries) && return false
+    if length(table) == length(entries)
+        ok = true
+        for (k, v) in entries
+            if get(table, k, _NOT_FOUND) !== v
+                ok = false
+                break
+            end
+        end
+        ok && return false
+    end
     empty!(table)
+    sizehint!(table, length(entries))
     for (k, v) in entries
         table[k] = v
     end
@@ -156,8 +188,9 @@ end
 @generated function _copy_slots!(y, copies)
     K, V = keytype(y), valtype(y)
     body = Expr[]
-    _is_plain(K) || K === Symbol || push!(body, :(k = keys[i]; keys[i] = $(_copy_expr(:k, K))::typeof(k)))
-    _is_plain(V) || push!(body, :(v = vals[i]; vals[i] = $(_copy_expr(:v, V))::typeof(v)))
+    _identity_copied(K) || push!(body, :(k = keys[i]; $(_copy_with_expr(rhs -> :(keys[i] = $rhs), :k, K))))
+    _is_plain_or_plain_union(V) || push!(body, :(v = vals[i]; $(_copy_with_expr(rhs -> :(vals[i] = $rhs), :v, V))))
+    isempty(body) && return :y
     return quote
         keys, vals = y.keys, y.vals
         for i in eachindex(vals)
@@ -169,16 +202,25 @@ end
 end
 
 # Generate these loops so _copy_expr can split declared key, value and element types, as for fields.
-# A vector `entries` also keeps each copied pair.
+# A pre-allocated vector `entries` keeps each copied pair.
 @generated function _copy_entries!(y, x, copies, entries)
     copy_key = _copy_expr(:k, keytype(x))
     copy_value = _copy_expr(:v, valtype(x))
-    keep = entries === Nothing ? nothing : :(push!(entries, key => value))
+    if entries === Nothing
+        return quote
+            for (k, v) in x
+                y[$copy_key] = $copy_value
+            end
+            return y
+        end
+    end
     return quote
+        idx = 0
         for (k, v) in x
-            key, value = $copy_key::typeof(k), $copy_value::typeof(v)
+            key, value = $copy_key, $copy_value
             y[key] = value
-            $keep
+            idx += 1
+            @inbounds entries[idx] = key => value
         end
         return y
     end
@@ -186,21 +228,30 @@ end
 
 # From Julia 1.11, an IdSet indexes its members by identity in fields of its own, and Base copies
 # that index unchanged, so the copied set does not find its copied members. Reinserting them
-# rebuilds the index. Before 1.11, an IdSet wraps an IdDict, which the generic field copy rebuilds
-# while keeping aliases to it, as Base does.
+# rebuilds the index; plain/Symbol members keep the same objectids and can copy directly. Before
+# 1.11, an IdSet wraps an IdDict, which the generic field copy rebuilds while keeping aliases to it,
+# as Base does.
 @static if !hasfield(Base.IdSet{Any}, :dict)
     function specialized_deepcopy_internal(x::S, copies) where {S <: Base.IdSet}
-        haskey(copies, x) && return copies[x]::S
+        cached = get(copies, x, _NOT_FOUND)
+        cached !== _NOT_FOUND && return cached::S
+        if _unchanged_key(eltype(S))
+            y = copy(x)
+            copies[x] = y
+            return y
+        end
         y = S()
         copies[x] = y
+        isempty(x) && return y
+        sizehint!(y, length(x))
         return _copy_members!(y, x, copies)
     end
 
     @generated function _copy_members!(y, x, copies)
-        copy = _copy_expr(:k, eltype(x))
+        step = _copy_with_expr(rhs -> :(push!(y, $rhs)), :k, eltype(x))
         return quote
             for k in x
-                push!(y, $copy::typeof(k))
+                $step
             end
             return y
         end
@@ -208,12 +259,12 @@ end
 end
 
 @generated function _copy_elements!(y, x, copies)
-    copy = _copy_expr(:xi, eltype(x))
+    step = _copy_with_expr(rhs -> :(y[i] = $rhs), :xi, eltype(x))
     return quote
         for i in eachindex(y, x)
             if isassigned(x, i)
                 xi = x[i]
-                y[i] = $copy::typeof(xi)
+                $step
             end
         end
         return y
@@ -221,14 +272,89 @@ end
 end
 
 @static if isdefined(Base, :Memory)
+    # Inline element types that can hold raw pointers (e.g. `Union{Cstring, Int}`, `Ptr{Cvoid}`, or
+    # inline structs holding one) have no `isassigned` guard for spare/popped `Memory` capacity.
+    # Track copied slots per `Memory` only when an `Array` covers a proper subset of its backing
+    # `Memory`, so unreferenced spare capacity does not trigger false `PointerCopyError`s while
+    # shared slices, direct `Memory` references, and custom `Memory{T}` methods still work.
+    mutable struct _SlotMask
+        copied::BitVector
+        remaining::Int
+    end
+    mutable struct _CopiedSlots
+        pending_mem::Any
+        pending_first::Int
+        pending_last::Int
+        masks::IdDict{Any, _SlotMask}
+    end
+    _CopiedSlots() = _CopiedSlots(nothing, 1, 0, IdDict{Any, _SlotMask}())
+    mutable struct _CopiedSlotsKey end
+    const _COPIED_SLOTS = _CopiedSlotsKey()
+
+    function _has_inline_raw_pointer(@nospecialize(T))
+        inline = isbitstype(T) || Base.isbitsunion(T) ||
+            (isconcretetype(T) && !ismutabletype(T) && Base.allocatedinline(T) && Base.datatype_pointerfree(T))
+        return inline && _holds_raw_pointer(T)
+    end
+    @generated _inline_raw_pointer(::Type{T}) where {T} = _has_inline_raw_pointer(T)
+
+    @generated function _copy_element_range!(y, x, copies, first_idx::Int, last_idx::Int, state::_SlotMask)
+        step = _copy_with_expr(rhs -> :(y[i] = $rhs), :xi, eltype(x))
+        return quote
+            copied = state.copied
+            for i in first_idx:last_idx
+                if !copied[i]
+                    # Mark in progress before calling the element copier so a cycle back to the
+                    # backing Memory skips this slot instead of recursing infinitely.
+                    copied[i] = true
+                    state.remaining -= 1
+                    if isassigned(x, i)
+                        xi = x[i]
+                        $step
+                    end
+                end
+            end
+            return y
+        end
+    end
+
+    # Construct an Array directly from its MemoryRef and size without Base.wrap's checks or
+    # Julia 1.11's GenericMemory slicing for non-1D arrays.
+    @generated _new_array(ref::MemoryRef{T}, dims::NTuple{N, Int}) where {T, N} = Expr(:new, Array{T, N}, :ref, :dims)
+
     # Since Julia 1.11, Array stores its shape and a MemoryRef in `size` and `ref`. Copying the ref
     # preserves shared backing Memory and offsets. Register the empty array first so elements can
-    # refer back to it, as in Base.deepcopy.
+    # refer back to it, as in Base.deepcopy. Plain (and plain-union) arrays cannot form cycles and
+    # wrap their copied MemoryRef directly, avoiding a throwaway 0-D allocation and field mutations.
     function specialized_deepcopy_internal(x::Array{T, N}, copies) where {T, N}
-        haskey(copies, x) && return copies[x]::Array{T, N}
+        cached = get(copies, x, _NOT_FOUND)
+        cached !== _NOT_FOUND && return cached::Array{T, N}
+        if _plain_or_plain_union(T)
+            ref = _copy_value(getfield(x, :ref), copies)
+            y = _new_array(ref, getfield(x, :size))
+            copies[x] = y
+            return y
+        end
         y = Array{T, N}(undef, ntuple(_ -> 0, Val(N)))
         copies[x] = y
-        setfield!(y, :ref, _copy_value(getfield(x, :ref), copies))
+        ref = getfield(x, :ref)
+        if _inline_raw_pointer(T)
+            mem = getfield(ref, :mem)
+            off = Base.memoryrefoffset(ref)
+            len = length(x)
+            if off != 1 || len != length(mem)
+                slots = get!(_CopiedSlots, copies, _COPIED_SLOTS)::_CopiedSlots
+                slots.pending_mem = mem
+                slots.pending_first = off
+                slots.pending_last = off + len - 1
+                copied_ref = _copy_value(ref, copies)
+                slots.pending_mem === mem && (slots.pending_mem = nothing)
+                setfield!(y, :ref, copied_ref)
+                setfield!(y, :size, getfield(x, :size))
+                return y
+            end
+        end
+        setfield!(y, :ref, _copy_value(ref, copies))
         setfield!(y, :size, getfield(x, :size))
         return y
     end
@@ -241,10 +367,39 @@ end
     end
 
     function specialized_deepcopy_internal(x::Memory{T}, copies) where {T}
-        haskey(copies, x) && return copies[x]::Memory{T}
-        y = _plain(T) ? copy(x) : Memory{T}(undef, length(x))
+        if _inline_raw_pointer(T)
+            slots_any = get(copies, _COPIED_SLOTS, nothing)
+            if slots_any !== nothing
+                slots = slots_any::_CopiedSlots
+                has_pending = slots.pending_mem === x
+                first_idx = has_pending ? slots.pending_first : 1
+                last_idx = has_pending ? slots.pending_last : length(x)
+                has_pending && (slots.pending_mem = nothing)
+                cached = get(copies, x, _NOT_FOUND)
+                if cached !== _NOT_FOUND
+                    y = cached::Memory{T}
+                    state = get(slots.masks, x, nothing)
+                    if state !== nothing
+                        _copy_element_range!(y, x, copies, first_idx, last_idx, state)
+                        state.remaining == 0 && delete!(slots.masks, x)
+                    end
+                    return y
+                elseif has_pending
+                    y = Memory{T}(undef, length(x))
+                    copies[x] = y
+                    state = _SlotMask(falses(length(x)), length(x))
+                    slots.masks[x] = state
+                    _copy_element_range!(y, x, copies, first_idx, last_idx, state)
+                    state.remaining == 0 && delete!(slots.masks, x)
+                    return y
+                end
+            end
+        end
+        cached = get(copies, x, _NOT_FOUND)
+        cached !== _NOT_FOUND && return cached::Memory{T}
+        y = _plain_or_plain_union(T) ? copy(x) : Memory{T}(undef, length(x))
         copies[x] = y
-        if !_plain(T)
+        if !_plain_or_plain_union(T)
             # Every mutable element gets an entry; reserving them avoids repeated rehashing.
             isconcretetype(T) && ismutabletype(T) && sizehint!(copies, length(copies) + length(x))
             _copy_elements!(y, x, copies)
@@ -254,10 +409,11 @@ end
 else
     # Julia 1.10: copy each array's buffer separately, matching Base.deepcopy for reshape aliases.
     function specialized_deepcopy_internal(x::Array{T, N}, copies) where {T, N}
-        haskey(copies, x) && return copies[x]::Array{T, N}
-        y = _plain(T) ? copy(x) : similar(x)
+        cached = get(copies, x, _NOT_FOUND)
+        cached !== _NOT_FOUND && return cached::Array{T, N}
+        y = _plain_or_plain_union(T) ? copy(x) : similar(x)
         copies[x] = y
-        if !_plain(T)
+        if !_plain_or_plain_union(T)
             # Every mutable element gets an entry; reserving them avoids repeated rehashing.
             isconcretetype(T) && ismutabletype(T) && sizehint!(copies, length(copies) + length(x))
             _copy_elements!(y, x, copies)

@@ -14,20 +14,34 @@ using SpecializedDeepcopy: SpecializedDeepcopy
 _is_workspace(name, F) = (name === :any_du && F === Vector{Any}) || (name === :typed_du && F === Dict{DataType, Any})
 
 function _workspace_copy(x::W, copies) where {W}
-    haskey(copies, x) && return copies[x]::W
+    cached = get(copies, x, SpecializedDeepcopy._NOT_FOUND)
+    cached !== SpecializedDeepcopy._NOT_FOUND && return cached::W
     y = W()
     copies[x] = y
     return y
 end
 
 @generated function SpecializedDeepcopy.specialized_deepcopy_internal(x::Union{DiffCache, FixedSizeDiffCache}, copies)
-    fields = map(1:fieldcount(x)) do i
-        F = fieldtype(x, i)
-        v = :(getfield(x, $i))
-        _is_workspace(fieldname(x, i), F) ? :(_workspace_copy($v, copies)) :
-            :(let v = $v; SpecializedDeepcopy._copy_value(v, copies)::typeof(v) end)
+    for i in 1:fieldcount(x)
+        if SpecializedDeepcopy._is_raw_pointer(fieldtype(x, i))
+            return :(throw(SpecializedDeepcopy.PointerCopyError($x, $(QuoteNode(fieldname(x, i))))))
+        end
     end
-    return Expr(:new, x, fields...)
+    body = Expr(:block)
+    copied = Symbol[]
+    for i in 1:fieldcount(x)
+        F = fieldtype(x, i)
+        v, c = Symbol(:v, i), Symbol(:c, i)
+        push!(body.args, :($v = getfield(x, $i)))
+        if _is_workspace(fieldname(x, i), F)
+            push!(body.args, :($c = _workspace_copy($v, copies)))
+        else
+            push!(body.args, :($c = $(SpecializedDeepcopy._copy_expr(v, F))))
+        end
+        push!(copied, c)
+    end
+    push!(body.args, :(return $(Expr(:new, x, copied...))))
+    return body
 end
 
 end
