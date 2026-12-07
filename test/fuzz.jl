@@ -54,6 +54,14 @@ end
 Base.cconvert(::Type{Ref{StateLaw}}, law::StateLaw) = Ref(LawState(nothing, Ref(law)))
 Base.unsafe_convert(::Type{Ref{StateLaw}}, root::Base.RefValue{LawState}) = Base.unsafe_convert(Ref{StateLaw}, root[].law)
 
+# Inline immutable callable holding a reference back to its wrapper, to exercise FunctionWrapper
+# cycles through inline Ref storage in both root orders.
+struct InlineCycleLaw
+    box::Vector{Any}
+    gain::Int
+end
+(law::InlineCycleLaw)(x::Int) = law.gain * x
+
 # A value without references whose copy method changes it, so that the check sees where the method ran.
 # The copy takes the bits of a field that a constructor can leave unset, so there the value stays.
 struct Bumped
@@ -133,12 +141,18 @@ end
 
 const SCALARS = Any[Int, Int8, UInt64, Float64, Float32, Bool, UInt8, Char, Symbol, String, Nothing, Missing]
 const REGEXES = [r"a+", r"b*c", r"\d"]
-const KEYS = Any[Int, String, Symbol]
+const KEYS = Any[Int, String, Symbol, Union{Nothing, Int}, Union{Nothing, Symbol}]
 # Trim families keep the scalar keys: a stored table with identity keys would need hashes from after
 # the build, and their fixed seeds guard known compiler limits.
 const ID_KEYS = Any[KEYS; IdentityKey; ContentKey]
 const METHOD_KEYS = Any[ID_KEYS; TaggedKey; NamedKey; Union{Nothing, TaggedKey}]
 key_types(trim, methods) = trim ? KEYS : methods ? METHOD_KEYS : ID_KEYS
+set_eltypes(trim, methods) = trim ? Any[Int, Symbol, Union{Nothing, Int}] :
+    methods ? Any[Int, Symbol, Union{Nothing, Int}, TaggedKey] :
+    Any[Int, Symbol, Union{Nothing, Int}]
+# Base.deepcopy does not rebuild IdSet indexes on Julia 1.11+, so IdSet members in the Base-compared
+# families must keep their objectid across copying; changing IdSet members are tested in fuzz_cases.jl.
+idset_eltypes() = Any[Int, Symbol, Union{Nothing, Int}, Union{Nothing, Symbol}]
 const NAMES = [:red, :green, :blue]
 const DEFINED = Ref(0)
 
@@ -152,9 +166,11 @@ function random_type(rng, family, self, depth; trim, methods)
     # Wrapping the 16 variants of wide_tuple(4) in another Union would exceed the trim split limit.
     optional(T) = (t = inner(); trim && t === wide_tuple(4) ? t : :(Union{$T, $t}))
     depth <= 0 && return leaf()
-    choice = rand(rng, 1:19)
-    # A Union with a raw pointer member, which no value holds, must copy like one without it.
-    choice == 1 && return rand(rng, Bool) ? :(Union{Nothing, $self}) : :(Union{Nothing, Ptr{UInt}, $self})
+    choice = rand(rng, 1:20)
+    # Unions with raw pointers (including tag-0 pointers like Cstring / Ptr{UInt} with UInt8) that
+    # no live value holds must copy cleanly, including with Array spare capacity.
+    choice == 1 && return rand(rng, Any[:(Union{Nothing, $self}), :(Union{Nothing, Ptr{UInt}, $self}),
+        Union{Cstring, Int}, Union{Ptr{UInt}, UInt8}])
     choice == 2 && return :(Vector{$self})
     choice == 3 && return :(Dict{$(rand(rng, key_types(trim, methods))), $self})
     choice == 4 && return optional(Nothing)
@@ -168,7 +184,8 @@ function random_type(rng, family, self, depth; trim, methods)
     choice == 11 && return trim ? :(Tuple{$(leaf()), $(leaf())}) : :(Tuple{$(inner()), $(inner())})
     choice == 12 && return :(NamedTuple{(:a, :b), Tuple{$(inner()), $(inner())}})
     choice == 13 && return :(Base.RefValue{$(inner())})
-    choice == 14 && return rand(rng, Any[BitVector, Set{Int}, Base.IdSet{Int},
+    choice == 14 && return rand(rng, Any[BitVector, :(Set{$(rand(rng, set_eltypes(trim, methods)))}),
+        :(Base.IdSet{$(rand(rng, idset_eltypes()))}), :(Array{$(inner()), 0}),
         Tuple{Float64, Union{Missing, Float64}}, :(Couple{$(inner()), $(inner())})])
     if choice == 15
         # Exercise the 16-variant limit, its boundary, and integer overflow in variant counting.
@@ -180,8 +197,8 @@ function random_type(rng, family, self, depth; trim, methods)
         return rand(rng, Any[Any, Real, AbstractVector{Float64}, Function, Tuple{Vararg{Int}}, Holder{Any}, Holder{Real}])
     end
     if choice == 17 && methods
-        # Containers without references must still call Bumped's override.
-        bumped_types = Any[Bumped, Tuple{Bumped, Int}, Some{Bumped}]
+        # Containers and Unions without references must still call Bumped's override.
+        bumped_types = Any[Bumped, Tuple{Bumped, Int}, Some{Bumped}, Union{Nothing, Bumped}, Vector{Union{Nothing, Bumped}}]
         trim && return rand(rng, Any[Shared, :(Rebuilt{$(inner())}), bumped_types...])
         return rand(rng, Any[Shared, :(Rebuilt{$(inner())}), bumped_types..., FunctionWrapper{Int, Tuple{Int}}, Base.GenericCondition{FuzzLock}])
     end
@@ -194,6 +211,8 @@ function random_type(rng, family, self, depth; trim, methods)
     end
     # Sample wrapper fields directly too.
     choice == 19 && methods && !trim && return FunctionWrapper{Int, Tuple{Int}}
+    # Sample pointer-containing Union vectors directly (for spare-capacity and slice coverage).
+    choice == 20 && return rand(rng, Any[Vector{Union{Cstring, Int}}, Vector{Union{Ptr{UInt}, UInt8}}])
     return leaf()
 end
 
@@ -252,7 +271,7 @@ function generate(rng, family; depth = 3, width = 3)
     roots = Any[value(env, rand(rng, family), depth) for _ in 1:rand(rng, 1:3)]
     rewire!(env, rand(rng, 0:(width + 1)))
     first_roots = Any[]
-    states = filter(o -> o isa LawState, env.pool)
+    states = filter(o -> o isa LawState || o isa Base.RefValue{InlineCycleLaw}, env.pool)
     !isempty(states) && rand(rng, Bool) && push!(first_roots, rand(rng, states))
     !isempty(env.pool) && rand(rng) < 0.3 && push!(first_roots, rand(rng, env.pool))
     return Tuple(vcat(first_roots, roots))
@@ -263,7 +282,7 @@ function value(env, @nospecialize(F), depth)
     rng = env.rng
     if F isa Union
         # No value holds a raw pointer, whose copy raises PointerCopyError.
-        members = filter(m -> !(m <: Ptr), Base.uniontypes(F))
+        members = filter(m -> !SpecializedDeepcopy._is_raw_pointer(m), Base.uniontypes(F))
         if depth <= 0
             terminal = filter(m -> isbitstype(m) || m === String || m <: FixtureKey, members)
             isempty(terminal) || (members = terminal)
@@ -347,11 +366,25 @@ function value(env, @nospecialize(F), depth)
         return F(Tuple(Any[value(env, P, depth) for P in F.parameters[2].parameters]))
     elseif F <: Array
         T = eltype(F)
+        if ndims(F) == 0
+            x = Array{T, 0}(undef)
+            (inline_type(T) || rand(rng) < 0.8) && (x[] = value(env, T, depth - 1))
+            push!(env.pool, x)
+            return x
+        end
         n = depth <= 0 ? 0 : rand(rng, 0:env.width)
-        x = ndims(F) == 1 ? Vector{T}(undef, n) : Matrix{T}(undef, 2, n)
-        for i in eachindex(x)
-            # Leave holes in reference-containing arrays.
-            (inline_type(T) || rand(rng) < 0.8) && (x[i] = value(env, T, depth - 1))
+        if ndims(F) == 1 && n > 0 && rand(rng) < 0.35
+            # Build via push! to exercise spare backing-Memory capacity (including tag-0 pointer Unions).
+            x = T[]
+            for _ in 1:n
+                push!(x, value(env, T, depth - 1))
+            end
+        else
+            x = ndims(F) == 1 ? Vector{T}(undef, n) : Matrix{T}(undef, 2, n)
+            for i in eachindex(x)
+                # Leave holes in reference-containing arrays.
+                (inline_type(T) || rand(rng) < 0.8) && (x[i] = value(env, T, depth - 1))
+            end
         end
         # Make shared storage available to later rewiring.
         if ndims(F) == 2 && rand(rng, Bool)
@@ -360,7 +393,11 @@ function value(env, @nospecialize(F), depth)
             x = reshape(flat, size(x))
         end
         # From Julia 1.11, a vector can share the storage of another one from a later offset.
-        if isdefined(Base, :Memory) && ndims(F) == 1 && length(x) >= 2 && rand(rng) < 0.25
+        # Skip inline raw-pointer element types here: specialized_deepcopy deliberately skips slots
+        # outside reachable Array/Memory ranges, whereas Fuzz.check inspects the whole backing Memory
+        # (partial slices over inline raw-pointer Memory are checked explicitly in fuzz_cases.jl).
+        if isdefined(Base, :Memory) && ndims(F) == 1 && length(x) >= 2 &&
+                !SpecializedDeepcopy._has_inline_raw_pointer(T) && rand(rng) < 0.25
             push!(env.pool, x)
             x = shifted(x)
         end
@@ -371,13 +408,18 @@ function value(env, @nospecialize(F), depth)
         for _ in 1:(depth <= 0 ? 0 : rand(rng, 0:env.width))
             x[value(env, keytype(F), 0)] = value(env, valtype(F), depth - 1)
         end
+        # Occasionally delete an entry to leave tombstones in the slot table.
+        !isempty(x) && rand(rng) < 0.3 && delete!(x, first(keys(x)))
         push!(env.pool, x)
         return x
     elseif F <: AbstractSet
         x = F()
-        for _ in 1:rand(rng, 0:env.width)
-            push!(x, rand(rng, Int))
+        T = eltype(F)
+        for _ in 1:(depth <= 0 ? 0 : rand(rng, 0:env.width))
+            push!(x, value(env, T, 0))
         end
+        !isempty(x) && rand(rng) < 0.3 && delete!(x, first(x))
+        push!(env.pool, x)
         return x
     elseif F <: Base.RefValue
         T = eltype(F)
@@ -400,7 +442,7 @@ function value(env, @nospecialize(F), depth)
     elseif F <: Base.GenericCondition
         return Base.GenericCondition(LOCK)
     elseif F <: FunctionWrapper
-        choice = rand(rng, 1:4)
+        choice = rand(rng, 1:5)
         callable = if choice == 1
             law = Law(value(env, Any, depth - 1))
             push!(env.pool, law)
@@ -410,14 +452,19 @@ function value(env, @nospecialize(F), depth)
         elseif choice == 3
             captured = value(env, Vector{Int}, 1)
             x -> x + length(captured)
-        else
+        elseif choice == 4
             StateLaw(rand(rng, 1:5))
+        else
+            InlineCycleLaw(Any[nothing], rand(rng, 1:5))
         end
         x = F(callable)
         if callable isa StateLaw
             state = getfield(x, :obj)[]
             state.wrapper = x
             push!(env.pool, state)
+        elseif callable isa InlineCycleLaw
+            callable.box[1] = x
+            push!(env.pool, getfield(x, :obj))
         end
         push!(env.pool, x)
         return x
@@ -445,26 +492,43 @@ function struct_value(env, T, depth)
     return x
 end
 
-# Attempt `count` rewires between compatible objects; leave const fields and wrappers intact.
+# Attempt `count` rewires between compatible objects; leave const fields, sets, big numbers and
+# wrappers intact. Picking a compatible candidate from the pool yields much higher alias/cycle density.
 function rewire!(env, count)
     rng = env.rng
     isempty(env.pool) && return
+    pick(pred) = (cs = filter(pred, env.pool); isempty(cs) ? nothing : rand(rng, cs))
     for _ in 1:count
-        a, b = rand(rng, env.pool), rand(rng, env.pool)
+        a = rand(rng, env.pool)
         if a isa Array
-            a isa Vector && b isa eltype(a) && push!(a, b)
+            T = eltype(a)
+            b = pick(o -> o isa T)
+            b === nothing && continue
+            if ndims(a) == 0
+                a[] = b
+            elseif !isempty(a) && (rand(rng, Bool) || !isdefined(Base, :Memory) || ndims(a) != 1)
+                a[rand(rng, eachindex(a))] = b
+            elseif a isa Vector && isdefined(Base, :Memory)
+                push!(a, b)
+            end
         elseif a isa AbstractDict
-            b isa valtype(a) && (a[value(env, keytype(a), 0)] = b)
+            V = valtype(a)
+            b = pick(o -> o isa V)
+            b === nothing || (a[value(env, keytype(a), 0)] = b)
         elseif a isa Base.RefValue
-            b isa eltype(a) && (a[] = b)
-        elseif a isa FunctionWrapper
+            T = eltype(a)
+            b = pick(o -> o isa T)
+            b === nothing || (a[] = b)
+        elseif a isa Union{FunctionWrapper, AbstractSet, BigInt}
             continue
         else
             T = typeof(a)
-            j = rand(rng, 1:fieldcount(T))
-            isconst(T, j) && continue
-            b isa fieldtype(T, j) || continue
-            setfield!(a, j, b, order(T, j)...)
+            mutable_fields = [j for j in 1:fieldcount(T) if !isconst(T, j)]
+            isempty(mutable_fields) && continue
+            j = rand(rng, mutable_fields)
+            F = fieldtype(T, j)
+            b = pick(o -> o isa F)
+            b === nothing || setfield!(a, j, b, order(T, j)...)
         end
     end
 end
@@ -501,10 +565,11 @@ else
     offset(::Array) = 1
 end
 
-# Optional fields with concrete, inline, immutable types without references are copied by bits.
-# The package also excludes raw pointers, absent from fuzz values.
+# Optional fields with concrete, inline, immutable types without references or raw pointers are
+# copied by bits, matching SpecializedDeepcopy._copies_bits.
 bits_field(T, j) = j > fieldcount(T) - T.name.n_uninitialized &&
-    (F = fieldtype(T, j); isconcretetype(F) && !ismutabletype(F) && Base.allocatedinline(F) && Base.datatype_pointerfree(F))
+    (F = fieldtype(T, j); isconcretetype(F) && !ismutabletype(F) && Base.allocatedinline(F) &&
+     Base.datatype_pointerfree(F) && !SpecializedDeepcopy._holds_raw_pointer(F))
 
 # Set and pre-1.11 IdSet store members in a backing dictionary.
 table(x::AbstractSet) = hasfield(typeof(x), :dict) ? getfield(x, :dict) : nothing
