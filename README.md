@@ -4,7 +4,7 @@
 
 The target contract is **`Base.deepcopy` with stricter pointer handling**: preserve types, values, aliases and cycles, with an explicit ownership policy for pointer-backed state. The current implementation has the non-pointer differences listed below.
 
-Supports Julia 1.10–1.13. Trim tests require Julia 1.12 or later.
+Supports Julia 1.10–1.13. Trim tests require Julia 1.12 or later. CI also tests daily against Julia's active release-branch nightlies (`1.10-nightly`, `1.13-nightly`, `1.14-nightly`) and `pre` across Linux, macOS, and Windows, though not against `nightly` (`master`) itself.
 
 ## Usage
 
