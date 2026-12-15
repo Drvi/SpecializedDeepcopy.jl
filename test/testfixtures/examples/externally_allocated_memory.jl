@@ -2,7 +2,7 @@
 # pointer, and Base.deepcopy copies the address, so the copy uses memory that the original's
 # finalizer frees. A method that duplicates the memory gives each copy its own allocation.
 #
-# Run this file alone from the package directory: julia --project test/examples/externally_allocated_memory.jl
+# Run this file alone from the package directory: julia --project test/testfixtures/examples/externally_allocated_memory.jl
 # The test suite includes this file and calls test_externally_allocated_memory(). The trimmed test program
 # includes it for its definitions only.
 using SpecializedDeepcopy

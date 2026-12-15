@@ -1,0 +1,6 @@
+name = "TrimSetup"
+uuid = "3ca01233-ca37-494e-8347-b03c73038e0c"
+
+[deps]
+SpecializedDeepcopy = "d9f839d0-568b-4a2d-afd8-98575451154f"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"

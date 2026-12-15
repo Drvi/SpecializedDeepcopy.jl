@@ -5,14 +5,11 @@ export specialized_deepcopy, specialized_deepcopy_internal, PointerCopyError
 """
     specialized_deepcopy(x[, copies::IdDict{Any,Any}])
 
-Copy `x` using generated code for its concrete type. The target contract is `Base.deepcopy` with
-stricter pointer handling; the current exceptions are described below and in the README.
+Deep-copy `x`, preserving its type, aliases and cycles. Concrete field and element types and
+small unions let the copier specialize calls for `juliac --trim=safe`. Custom methods and
+inference limits can still require runtime dispatch.
 
-Concrete fields and elements, or supported small unions, can avoid runtime dispatch. Custom methods
-and inference limits can still prevent compilation with `juliac --trim=safe`.
-
-`copies` maps originals to their copies. Copy related values as one tuple, or pass the same `copies`
-to several calls, to preserve sharing between them:
+To preserve sharing across roots, copy them together or reuse the same identity map.
 
 ```julia
 weights = [1.0, 2.0]
@@ -25,22 +22,16 @@ d = specialized_deepcopy((weights,), copies)
 @assert d[1] === c
 ```
 
-After the copy, each call completes the copied `Dict`s of that call whose keys can change during the
-copy, and raises `ArgumentError` when it cannot. If a call throws, `copies` holds unfinished copies, so
-do not pass it to another call. Custom methods copy nested values with
-[`specialized_deepcopy_internal`](@ref), not with this function.
+Each call repairs copied dictionaries whose keys changed during traversal. If the copied entries
+cannot coexist or the tables fail to stabilize, it throws `ArgumentError`. Discard `copies` after
+an exception because it may contain unfinished objects.
 
-Base copies raw pointer addresses unchanged. Here a raw pointer (`Ptr`, `Cstring`, `Cwstring` or
-`Core.LLVMPtr`) or `WeakRef` raises [`PointerCopyError`](@ref), unless an enclosing type's method
-handles ownership. The FunctionWrappers extension rebuilds the copied callable's object pointer.
-
-Non-pointer exceptions include rebuilding `IdSet` tables to avoid Base's member-lookup bug from
-Julia 1.11, refilling a copied `Dict` after the copy when the hash or the equality of its keys changed
-during the copy, resetting PreallocationTools workspaces, and the custom-method rules of
-[`specialized_deepcopy_internal`](@ref).
+Raw pointers and weak references require an explicit copy method and otherwise raise
+[`PointerCopyError`](@ref). See [`specialized_deepcopy_internal`](@ref) for custom methods and
+the README for differences from `Base.deepcopy`.
 """
 function specialized_deepcopy(x::T) where {T}
-    (_plain(T) || T === Symbol) && return x
+    _unchanged(T) && return x
     return specialized_deepcopy(x, IdDict{Any, Any}())
 end
 function specialized_deepcopy(x, copies::IdDict{Any, Any})
@@ -55,26 +46,28 @@ const _NOT_FOUND = _NotFound()
 """
     specialized_deepcopy_internal(x, copies::IdDict{Any,Any})
 
-Copy `x` inside a call of [`specialized_deepcopy`](@ref). Add a method for your type to define its
-copy. Custom `Base.deepcopy_internal` methods do not apply to the generic field copier. `copies` maps
-originals to copies, some still under construction:
+Define a method for your type to customize [`specialized_deepcopy`](@ref). Start each copy with
+`specialized_deepcopy`. This internal function is for recursion and does not finalize dictionaries.
+The generic copier traverses fields directly and ignores custom `Base.deepcopy_internal` methods.
 
 1. Return a value of the same type as `x`.
-2. Copy each nested value with `specialized_deepcopy_internal(value, copies)`. Never call
-   `specialized_deepcopy` from `specialized_deepcopy_internal`, you may only call the internal
-   version recursively.
-3. If the type is mutable, return `copies[x]` when `haskey(copies, x)`. Set `copies[x]` to the copy
-   before you copy a field that can lead back to `x`.
+2. Recurse with `specialized_deepcopy_internal(value, copies)`, passing the same identity map.
+   Never call `specialized_deepcopy` from a copy method. It could finalize unfinished dictionaries.
+3. For mutable objects, return an existing `copies[x]` or register the new object in `copies[x]`
+   before following a reference that can lead back to `x`.
 
-Do not inspect unfinished copies retrieved from `copies`. A trim-safe method must avoid runtime
-dispatch.
+Do not inspect unfinished copies retrieved from `copies`. Wait until the outermost
+`specialized_deepcopy` returns before looking up keys in a copied `Dict` or testing membership
+in a copied `Set`. Even without cycles, a copied key can have a new hash while still occupying
+its original slot. A trim-safe method must avoid runtime dispatch.
 
-A plain value is an `isbitstype` value containing no raw pointers; generic copying reuses it without
-calling a custom method. Constructor-optional fields also bypass custom methods when their declared
-type is concrete, inline, immutable, and contains neither references nor raw pointers. This applies
-even to initialized fields: unset storage can hold invalid Union tags without a definedness flag.
+Generic copying reuses `isbitstype` values that contain no raw pointers without calling custom methods.
+Constructor-omitted inline fields without references can contain uninitialized bits. An unset
+field reads as its declared type, or the first member of `Base.uniontypes` for an inline union.
+For that type the copier preserves the bits or throws [`PointerCopyError`](@ref) if they can
+contain an address. This also applies when the field is set. Other union members copy normally.
 
-For example, explicitly share a lookup table:
+A method can share a lookup table across copies.
 
 ```julia
 struct LookupTable
@@ -85,20 +78,12 @@ SpecializedDeepcopy.specialized_deepcopy_internal(x::LookupTable, copies) = x
 """
 specialized_deepcopy_internal(x, copies) = _copy_by_fields(x, copies)
 
-# Generic copy paths bypass customization for pointer-free bits values.
 _copy_value(x::T, copies) where {T} = _plain(T) ? x : specialized_deepcopy_internal(x, copies)
 
-# Bound inference by nested type parameters, not by object traversal depth.
+# Limit inference by type-parameter depth. Linked-list length does not affect this bound.
 const MAX_INFERRED_TYPE_DEPTH = 16
 
-# Julia's internal recursion_relation hook bypasses a soft recursion limit for `_copy_value`
-# while its value type's parameter depth is within the bound. Other inference limits still apply.
-# Without the hook, inference can widen nested copy calls and leave them unresolved under --trim.
-# _copy_expr splits unions separately because inference's own union splitting can hit a hard limit
-# without consulting this hook.
-# Depth counts type parameters: Float64 has depth 1, Tuple{Vector{Float64}} has depth 3, and a
-# non-parametric linked-list type stays at depth 1. test/trim/shapes.jl covers the boundary;
-# test/runtests.jl checks that precompilation preserves the hook.
+# Let inference follow recursive copies of bounded types under --trim.
 function _copy_recursion_ends(method, callee_method, @nospecialize(sig), @nospecialize(earlier_sig))
     s = Base.unwrap_unionall(sig)
     s isa DataType && length(s.parameters) >= 2 || return false
@@ -120,14 +105,11 @@ end
 """
     PointerCopyError(type, field)
 
-Copying a value of `type` encountered a raw pointer (`Ptr`, `Cstring`, `Cwstring` or `Core.LLVMPtr`)
-or `WeakRef`. `field` names the raw pointer field, or is `nothing` for a bare pointer or `WeakRef`.
+The default copier encountered a raw pointer (`Ptr`, `Cstring`, `Cwstring` or `Core.LLVMPtr`),
+a field whose uninitialized bits can contain an address, or a `WeakRef`. The exception identifies
+the enclosing type and field, or the value's type and `nothing` for a bare pointer or weak reference.
 
-A copied pointer does not retain the storage's owner. A field-by-field `WeakRef` copy is not
-registered with the garbage collector. Either can dangle after the original storage is freed.
-
-Add `SpecializedDeepcopy.specialized_deepcopy_internal(x::T, copies)` for the enclosing type to define
-safe ownership, for example by sharing `x` or duplicating its storage.
+Define [`specialized_deepcopy_internal`](@ref) for the resource owner to share or duplicate it.
 """
 struct PointerCopyError <: Exception
     type::Type
@@ -135,19 +117,27 @@ struct PointerCopyError <: Exception
 end
 
 function Base.showerror(io::IO, e::PointerCopyError)
-    print(io, "PointerCopyError: specialized_deepcopy cannot copy a value of type ", e.type, ". ")
+    print(io, "PointerCopyError: cannot copy ", e.type)
     if e.field === nothing
-        print(io, "The value is a raw pointer or a WeakRef. ")
+        if e.type === WeakRef
+            print(io, ". A fieldwise copy would bypass weak-reference registration")
+        else
+            print(io, ". Copying the address does not retain its owner")
+        end
     else
-        print(io, "Its field `", e.field, "` is a raw pointer of type ", fieldtype(e.type, e.field), ". ")
+        print(io, " field `", e.field, "`")
+        if isconcretetype(e.type)
+            i = e.field isa Symbol ? Base.fieldindex(e.type, e.field, false) : e.field
+            if 1 <= i <= fieldcount(e.type)
+                print(io, " of type ", fieldtype(e.type, i))
+                U = _unset_type(e.type, i)
+                if U !== nothing && _holds_raw_pointer(U)
+                    print(io, ". An unset field can look like ", U, " with an uninitialized address")
+                end
+            end
+        end
     end
-    print(io, "A copy of it refers to memory that the copy does not keep alive. ")
-    if e.field === nothing
-        print(io, "Add a method `SpecializedDeepcopy.specialized_deepcopy_internal(x::T, copies)` for the type T that holds the value.")
-    else
-        print(io, "Add a method `SpecializedDeepcopy.specialized_deepcopy_internal(x::T, copies)` that shares or duplicates the value, ",
-            "with T = ", e.type, " if your code defines that type, or else a type of your own that holds the value.")
-    end
+    print(io, ". Define SpecializedDeepcopy.specialized_deepcopy_internal for an enclosing type you own.")
 end
 
 const RawPointer = Union{Ptr, Core.LLVMPtr, Cstring, Cwstring}
@@ -157,39 +147,34 @@ _is_raw_pointer(@nospecialize(T)) = T !== Union{} && T <: RawPointer
 
 # The bits of a plain value are a complete copy of it.
 _is_plain(@nospecialize(T)) = isbitstype(T) && !_holds_raw_pointer(T)
-# A Union whose every member is plain only ever holds plain values, so every runtime value bypasses
-# custom methods and copies unchanged. Checking each member with `_is_plain` (rather than
-# `Base.isbitsunion`) ensures non-isbits inline structs (e.g. a struct with a Union field) still
-# invoke custom copy methods.
-_is_plain_union(@nospecialize(T)) = T isa Union && all(_is_plain, Base.uniontypes(T))
-_is_plain_or_plain_union(@nospecialize(T)) = _is_plain(T) || _is_plain_union(T)
+# An inline union can contain non-isbits structs with custom copy methods. Check each member.
+function _identity_copied(@nospecialize(T))
+    (_is_plain(T) || T === Symbol) && return true
+    return T isa Union && all(_identity_copied, Base.uniontypes(T))
+end
 function _holds_raw_pointer(@nospecialize(T))
-    T === Union{} && return false
+    # Type objects are shared, including the inline singleton Type{Union{}}.
+    T <: Type && return false
     T isa Union && return any(_holds_raw_pointer, Base.uniontypes(T))
     return _is_raw_pointer(T) || any(_holds_raw_pointer, fieldtypes(T))
 end
 
-# Optional inline fields without references have no definedness flag. Their unset bits may contain
-# invalid Union tags, so transfer them without traversing fields or calling a custom method.
-function _copies_bits(T::DataType, i::Int)
-    i > fieldcount(T) - T.name.n_uninitialized || return false
+# Return the type an unset inline field reads as. A boxed field has a definedness flag.
+# Julia zeroes the outer selector of an inline union but leaves the payload uninitialized.
+function _unset_type(T::DataType, i::Int)
+    i > fieldcount(T) - T.name.n_uninitialized || return nothing
+    Base.DataTypeFieldDesc(T)[i].isptr && return nothing
     F = fieldtype(T, i)
-    return isconcretetype(F) && !ismutabletype(F) && Base.allocatedinline(F) && Base.datatype_pointerfree(F) &&
-        !_holds_raw_pointer(F)
+    F isa Union && return first(Base.uniontypes(F))
+    return Base.datatype_pointerfree(F) ? F : nothing
 end
 
 # Emit a literal Bool for each type so inference can resolve the branch.
 @generated _plain(::Type{T}) where {T} = _is_plain(T)
-@generated _plain_or_plain_union(::Type{T}) where {T} = _is_plain_or_plain_union(T)
+@generated _unchanged(::Type{T}) where {T} = _identity_copied(T)
 
-# Only constructor-omitted trailing fields need a definedness check. Non-atomic bits types and
-# isbits unions are always readable. Keep the check for all atomic fields: some layouts are boxed.
-# Inline structs containing references can also be undefined.
-function _may_be_undefined(T::DataType, i::Int)
-    F = fieldtype(T, i)
-    inline = (isbitstype(F) || Base.isbitsunion(F)) && !Base.isfieldatomic(T, i)
-    return i > fieldcount(T) - T.name.n_uninitialized && !inline
-end
+_may_be_undefined(T::DataType, i::Int, unset = _unset_type(T, i)) =
+    i > fieldcount(T) - T.name.n_uninitialized && unset === nothing
 
 _construct_expr(T::DataType, args) = T <: Tuple ? Expr(:tuple, args...) : Expr(:new, T, args...)
 
@@ -232,42 +217,83 @@ function _concrete_types(@nospecialize(F))
     return length(types) <= MAX_SPLIT_TYPES ? types : nothing
 end
 
-# Split finite declared unions and tuples into concrete calls. This handles tuple covariance and
-# avoids inference's union-splitting recursion limit, notably before Julia 1.13. A field such as
-# next::Union{Nothing, Node} must retain its recursive call under --trim.
-# Each branch asserts its concrete type directly (and returns plain values unchanged), avoiding an
-# outer `::typeof(v)` whose non-concrete Type union would box isbits union members at runtime.
-# Passing `use` places a sink (such as `y[i] = rhs` or `setfield!`) inside each typed branch so
-# inference does not merge back into a Union phi node and re-check `isa` or re-box plain members.
+# Runtime-allocated types whose layout cannot be reconstructed via `Expr(:new, ...)`.
+@static if isdefined(Core, :GenericMemory)
+    const _RuntimeOnlyStruct = Union{Core.OpaqueClosure, Core.GenericMemory, Core.GenericMemoryRef}
+else
+    const _RuntimeOnlyStruct = Core.OpaqueClosure
+end
+
+function _cannot_construct_by_fields(T::DataType)
+    T <: _RuntimeOnlyStruct && return true
+    @static if isdefined(Base, :datatype_hashiddenfields)
+        Base.datatype_hashiddenfields(T) && return true
+    end
+    return false
+end
+
+# Preserve custom pointer methods. Add field context only to an unhandled bare pointer.
+@inline function _copy_raw_pointer_field(v::P, copies, ::Type{T}, field::Union{Symbol, Int}) where {P <: RawPointer, T}
+    try
+        return specialized_deepcopy_internal(v, copies)::P
+    catch e
+        if e isa PointerCopyError
+            err = e::PointerCopyError
+            err.type === P && err.field === nothing && throw(PointerCopyError(T, field))
+        end
+        rethrow()
+    end
+end
+
+# Emit the consumer (e.g. setfield!) inside each branch so Julia can use its concrete result type.
+# Explicit branches keep recursive union copies resolvable under --trim.
 function _copy_with_expr(use, v::Symbol, @nospecialize(F))
-    _is_plain_or_plain_union(F) && return use(v)
+    _identity_copied(F) && return use(v)
     fn = GlobalRef(SpecializedDeepcopy, :_copy_value)
     isconcretetype(F) && return use(:($fn($v, copies)::$F))
     types = _concrete_types(F)
-    types === nothing && return use(:($fn($v, copies)::typeof($v)))
+    if types === nothing
+        # Boxed numbers and singletons are plain. Checking for them is cheaper than the dispatch.
+        return :(isbits($v) && nfields($v) == 0 && !($v isa RawPointer) ? $(use(v)) : $(use(:($fn($v, copies)::typeof($v)))))
+    end
     split = :(throw(TypeError(:specialized_deepcopy, "declared type", $F, $v)))
     for U in reverse(types)
-        rhs = _is_plain(U) ? v : :($fn($v, copies)::$U)
+        rhs = _identity_copied(U) ? v : :($fn($v, copies)::$U)
         split = :($v isa $U ? $(use(rhs)) : $split)
     end
     return split
 end
 _copy_expr(v::Symbol, @nospecialize(F)) = _copy_with_expr(identity, v, F)
 
+# Never traverse possibly uninitialized bits. Other union members have valid payloads.
+function _copy_field_with_expr(use, T::DataType, i::Int, v::Symbol, @nospecialize(F), @nospecialize(U))
+    field = QuoteNode(fieldname(T, i))
+    copy = if _is_raw_pointer(F)
+        use(:($(GlobalRef(SpecializedDeepcopy, :_copy_raw_pointer_field))($v, copies, $T, $field)))
+    else
+        _copy_with_expr(use, v, F)
+    end
+    (U === nothing || _is_plain(U)) && return copy
+    unset = _holds_raw_pointer(U) ? :(throw(PointerCopyError($T, $field))) : use(v)
+    return U === F ? unset : :($v isa $U ? $unset : $copy)
+end
+
+_field_pointer_error(T::DataType, i::Int) = :(throw(PointerCopyError($T, $(QuoteNode(fieldname(T, i))))))
+
 # Write fields directly, as Base.deepcopy does; constructors and their checks do not run.
 function _copy_by_fields_expr(T::DataType)
     _is_raw_pointer(T) && return :(throw(PointerCopyError($T, nothing)))
     _is_plain(T) && return :x
-    for i in 1:fieldcount(T)
-        if _is_raw_pointer(fieldtype(T, i))
-            return :(throw(PointerCopyError($T, $(QuoteNode(fieldname(T, i))))))
+    if _cannot_construct_by_fields(T) || _has_hidden_contents(T)
+        for i in 1:fieldcount(T)
+            _is_raw_pointer(fieldtype(T, i)) && return _field_pointer_error(T, i)
         end
-    end
-    if _has_hidden_contents(T)
-        message = "specialized_deepcopy_internal has no method for $T, whose contents are not fields"
+        message = "$T has runtime-managed storage and requires a specialized_deepcopy_internal method"
         return :(throw(ArgumentError($message)))
     end
     ismutabletype(T) && return _mutable_copy_expr(T)
+    # An immutable value whose fields are all reused is its own copy. Skip allocating an equal one.
+    all(_identity_copied, fieldtypes(T)) && return :x
     return _immutable_copy_expr(T)
 end
 
@@ -277,9 +303,7 @@ _order(T::DataType, i::Int) = Base.isfieldatomic(T, i) ? (QuoteNode(:sequentiall
 function _mutable_copy_expr(T::DataType)
     # n_uninitialized counts trailing fields that some constructor leaves unset.
     initialized = fieldcount(T) - T.name.n_uninitialized
-    # Load required fields once to seed `new` (the interpreter rejects `new` with fewer arguments),
-    # then reuse those locals when copying non-plain fields. Register the shell before recursing. A
-    # cycle may observe original values in required fields not yet replaced, or unset optional fields.
+    # The interpreter requires these arguments to new. Keep them for the recursive copy below.
     body = Expr(:block,
         :(cached = get(copies, x, _NOT_FOUND)),
         :(cached !== _NOT_FOUND && return cached::$T),
@@ -296,11 +320,11 @@ function _mutable_copy_expr(T::DataType)
     )
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
-        # A field of type `Union{}` never holds a value; required plain (or plain-union) fields are
-        # already copied in `y`.
-        (F === Union{} || (i <= initialized && _is_plain_or_plain_union(F))) && continue
+        # Required identity-copied fields already have their final values in y.
+        (F === Union{} || (i <= initialized && _identity_copied(F))) && continue
         order = _order(T, i)
         v = Symbol(:v, i)
+        U = _unset_type(T, i)
         # setfield! rejects const fields; use Base.deepcopy's runtime setter to initialize them.
         setter = if isconst(T, i)
             rhs -> :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), y, $(i - 1), $rhs))
@@ -308,15 +332,16 @@ function _mutable_copy_expr(T::DataType)
             rhs -> :(setfield!(y, $i, $rhs, $(order...)))
         end
         step = if i <= initialized
-            _copy_with_expr(setter, v, F)
+            _copy_field_with_expr(setter, T, i, v, F, U)
+        elseif U === F && _holds_raw_pointer(F)
+            _field_pointer_error(T, i)
         else
-            assign = _copies_bits(T, i) ? setter(v) : _copy_with_expr(setter, v, F)
             quote
                 $v = getfield(x, $i, $(order...))
-                $assign
+                $(_copy_field_with_expr(setter, T, i, v, F, U))
             end
         end
-        if _may_be_undefined(T, i)
+        if _may_be_undefined(T, i, U)
             step = :(if isdefined(x, $i, $(order...)); $step; end)
         end
         push!(body.args, step)
@@ -329,19 +354,24 @@ function _immutable_copy_expr(T::DataType)
     body = Expr(:block)
     copied = Symbol[]
     for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
         # An uninhabited field ends the defined prefix. Avoid isdefined here: after another field's
         # definedness check, it can make Julia 1.13 inference fail.
-        if fieldtype(T, i) === Union{}
+        if F === Union{}
             push!(body.args, :(return $(_construct_expr(T, copied))))
             return body
         end
-        if _may_be_undefined(T, i)
+        U = _unset_type(T, i)
+        if _may_be_undefined(T, i, U)
             # Like Base.deepcopy, reconstruct only the defined prefix.
             push!(body.args, :(isdefined(x, $i) || return $(_construct_expr(T, copied))))
         end
+        if U === F && _holds_raw_pointer(F)
+            push!(body.args, _field_pointer_error(T, i))
+            return body
+        end
         v, c = Symbol(:v, i), Symbol(:c, i)
-        copy = _copies_bits(T, i) ? v : _copy_expr(v, fieldtype(T, i))
-        push!(body.args, :($v = getfield(x, $i)), :($c = $copy))
+        push!(body.args, :($v = getfield(x, $i)), :($c = $(_copy_field_with_expr(identity, T, i, v, F, U))))
         push!(copied, c)
     end
     push!(body.args, :(return $(_construct_expr(T, copied))))
@@ -356,9 +386,7 @@ include("base_types.jl")
 
 if ccall(:jl_generating_output, Cint, ()) == 1
     let
-        # Precompile common container specializations (including MTKParameters buffer types) and
-        # the code-generator helpers so first-call latency on user structs only compiles the struct
-        # itself. Keep everything local so no extra types or state persist in the module.
+        # Exercise the container types used in numerical and nonnumeric parameter buffers.
         samples = (
             Float64[1.0],
             Float32[1.0f0],

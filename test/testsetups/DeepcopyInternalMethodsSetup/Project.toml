@@ -1,0 +1,5 @@
+name = "DeepcopyInternalMethodsSetup"
+uuid = "391566e3-f4aa-4f8e-a1f9-c200b7880cc1"
+
+[deps]
+SpecializedDeepcopy = "d9f839d0-568b-4a2d-afd8-98575451154f"

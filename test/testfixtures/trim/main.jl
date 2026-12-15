@@ -38,6 +38,14 @@ function @main(ARGS)
     report("nested numeric arrays", nested[1] === nested[2] !== numeric && nested[1] == numeric)
     copied_flat[1] = 10.0
     report("reshape shares one Memory", copied_square[1, 1] == 10.0 && flat[1] == 1.0)
+    T = Some{Union{Nothing, Int}}
+    partial = T[T(1), T(2), T(3)]
+    pop!(partial)
+    small_grid = reshape(partial, 1, 2)
+    push!(partial, T(3))
+    grid, vector = specialized_deepcopy((small_grid, partial))
+    vector[1] = T(9)
+    report("reshape shares overlapping storage", grid[1, 1] === T(9) && vector[3] === T(3) && partial[1] === T(1))
     report("view of a copied parent", copied_view[1] === copied_owners[2] !== owners[2])
     bits[1] = false
     report("BitVector", !bits[1] && values[8][1])
@@ -83,6 +91,9 @@ function @main(ARGS)
         e isa PointerCopyError && e.type === Handle && e.field === :address
     end
     report("raw pointer field", pointer_error)
+    handle = Ptr{TrimNativeHandle}(UInt(0x1000))
+    copied_holder, copied_handle = specialized_deepcopy((TrimNativeHolder(handle), handle))
+    report("custom pointer method in struct and tuple", copied_holder.ptr === copied_handle === Ptr{TrimNativeHandle}(C_NULL))
     chain_error = try
         specialized_deepcopy(tricky_chain(Tricky, Ptr{UInt}(UInt(0x1000)), Val(3)))
         false

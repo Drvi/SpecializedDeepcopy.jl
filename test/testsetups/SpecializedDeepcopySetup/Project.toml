@@ -1,0 +1,7 @@
+name = "SpecializedDeepcopySetup"
+uuid = "f7c248ca-48f2-4139-882e-4fc9f7a10568"
+
+[deps]
+FunctionWrappers = "069b7b12-0de2-55c6-9aab-29f3d0a68a2e"
+SpecializedDeepcopy = "d9f839d0-568b-4a2d-afd8-98575451154f"
+TypesSetup = "4f96573b-304d-4ef5-a847-a3debf7a9550"

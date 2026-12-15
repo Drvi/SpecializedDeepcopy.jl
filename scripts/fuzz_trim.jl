@@ -100,11 +100,11 @@ function logged(f, log; mode = "a")
     end
 end
 
-# Build test/trim/fuzz_probe.jl for the round and value in FUZZ_TRIM_ROUND and FUZZ_TRIM_VALUE.
-# Return (outcome, image recipe); a failed compilation has no recipe. As in test/trim/build.jl.
+# Build test/testfixtures/trim/fuzz_probe.jl for the round and value in FUZZ_TRIM_ROUND and FUZZ_TRIM_VALUE.
+# Return (outcome, image recipe); a failed compilation has no recipe. As in test/testsetups/TrimSetup.
 function compile(run_dir, log)
     image = JuliaC.ImageRecipe(; output_type = "--output-exe", trim_mode = "safe",
-        file = joinpath(run_dir, "source", "test", "trim", "fuzz_probe.jl"),
+        file = joinpath(run_dir, "source", "test", "testfixtures", "trim", "fuzz_probe.jl"),
         project = joinpath(run_dir, "environment"), img_path = joinpath(run_dir, "build", "image.o.a"))
     logged(() -> JuliaC.compile_products(image), log; mode = "w") && return "compiled", image
     # Strip ANSI color before matching either verifier diagnostic format.

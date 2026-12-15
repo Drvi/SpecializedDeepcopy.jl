@@ -1,18 +1,13 @@
-# A key whose hash reads one of its fields, in a table that the key refers to. The copy reaches the
-# table through the key, so the copied table receives the key before the copy sets the key's fields,
-# and the key's hash changes after the insertion. specialized_deepcopy checks each table that it
-# rebuilt after the copy has set every field, and reinserts the entries of a table that does not
-# find one of its keys. Base.deepcopy reads the unset fields of the key instead.
-#
-# Run this file alone from the package directory: julia --project test/examples/cyclic_key.jl
-# The test suite includes this file and calls test_cyclic_key(). The trimmed test program includes
-# it for its definitions only.
+# Run with julia --project test/testfixtures/examples/cyclic_key.jl.
+# Hashing the key during traversal would read `owner` before the copier sets it.
 using SpecializedDeepcopy
 using Test
 
 mutable struct CyclicKey
     table::Dict{CyclicKey, Int}
     owner::Vector{Int}
+    CyclicKey(table) = new(table)
+    CyclicKey(table, owner) = new(table, owner)
 end
 Base.hash(k::CyclicKey, h::UInt) = hash(objectid(k.owner), h)
 
@@ -20,8 +15,6 @@ function test_cyclic_key()
     @testset "cyclic key" begin
         key = CyclicKey(Dict{CyclicKey, Int}(), [1])
         key.table[key] = 1
-        # Whichever object the copy reaches first, the copied table finds the copied key, and the
-        # key refers to the copy of the table.
         for value in ((key,), (key, key.table), (key.table, key), (key.owner, key))
             copied = specialized_deepcopy(value)
             k = only(c for c in copied if c isa CyclicKey)
@@ -36,6 +29,8 @@ function test_cyclic_key()
             mutable struct CyclicKey
                 table::Dict{CyclicKey, Int}
                 owner::Vector{Int}
+                CyclicKey(table) = new(table)
+                CyclicKey(table, owner) = new(table, owner)
             end
             Base.hash(k::CyclicKey, h::UInt) = hash(objectid(k.owner), h)
             key = CyclicKey(Dict{CyclicKey, Int}(), [1])

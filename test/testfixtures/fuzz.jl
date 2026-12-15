@@ -147,12 +147,11 @@ const KEYS = Any[Int, String, Symbol, Union{Nothing, Int}, Union{Nothing, Symbol
 const ID_KEYS = Any[KEYS; IdentityKey; ContentKey]
 const METHOD_KEYS = Any[ID_KEYS; TaggedKey; NamedKey; Union{Nothing, TaggedKey}]
 key_types(trim, methods) = trim ? KEYS : methods ? METHOD_KEYS : ID_KEYS
-set_eltypes(trim, methods) = trim ? Any[Int, Symbol, Union{Nothing, Int}] :
-    methods ? Any[Int, Symbol, Union{Nothing, Int}, TaggedKey] :
-    Any[Int, Symbol, Union{Nothing, Int}]
+const SET_TYPES = Any[Int, Symbol, Union{Nothing, Int}]
+const METHOD_SET_TYPES = Any[SET_TYPES; TaggedKey]
 # Base.deepcopy does not rebuild IdSet indexes on Julia 1.11+, so IdSet members in the Base-compared
 # families must keep their objectid across copying; changing IdSet members are tested in fuzz_cases.jl.
-idset_eltypes() = Any[Int, Symbol, Union{Nothing, Int}, Union{Nothing, Symbol}]
+const IDSET_TYPES = Any[Int, Symbol, Union{Nothing, Int}, Union{Nothing, Symbol}]
 const NAMES = [:red, :green, :blue]
 const DEFINED = Ref(0)
 
@@ -167,8 +166,7 @@ function random_type(rng, family, self, depth; trim, methods)
     optional(T) = (t = inner(); trim && t === wide_tuple(4) ? t : :(Union{$T, $t}))
     depth <= 0 && return leaf()
     choice = rand(rng, 1:20)
-    # Unions with raw pointers (including tag-0 pointers like Cstring / Ptr{UInt} with UInt8) that
-    # no live value holds must copy cleanly, including with Array spare capacity.
+    # The generator picks only the non-pointer members of these Unions.
     choice == 1 && return rand(rng, Any[:(Union{Nothing, $self}), :(Union{Nothing, Ptr{UInt}, $self}),
         Union{Cstring, Int}, Union{Ptr{UInt}, UInt8}])
     choice == 2 && return :(Vector{$self})
@@ -183,9 +181,13 @@ function random_type(rng, family, self, depth; trim, methods)
     # Concrete tuple elements keep trim cases within the union-expansion limit.
     choice == 11 && return trim ? :(Tuple{$(leaf()), $(leaf())}) : :(Tuple{$(inner()), $(inner())})
     choice == 12 && return :(NamedTuple{(:a, :b), Tuple{$(inner()), $(inner())}})
-    choice == 13 && return :(Base.RefValue{$(inner())})
-    choice == 14 && return rand(rng, Any[BitVector, :(Set{$(rand(rng, set_eltypes(trim, methods)))}),
-        :(Base.IdSet{$(rand(rng, idset_eltypes()))}), :(Array{$(inner()), 0}),
+    if choice == 13
+        t = inner()
+        # A RefValue constructor can leave its field unset.
+        return rejected_when_unset(declared(t, self)) ? :(Some{$t}) : :(Base.RefValue{$t})
+    end
+    choice == 14 && return rand(rng, Any[BitVector, :(Set{$(rand(rng, methods && !trim ? METHOD_SET_TYPES : SET_TYPES))}),
+        :(Base.IdSet{$(rand(rng, IDSET_TYPES))}), :(Array{$(inner()), 0}),
         Tuple{Float64, Union{Missing, Float64}}, :(Couple{$(inner()), $(inner())})])
     if choice == 15
         # Exercise the 16-variant limit, its boundary, and integer overflow in variant counting.
@@ -203,15 +205,17 @@ function random_type(rng, family, self, depth; trim, methods)
         return rand(rng, Any[Shared, :(Rebuilt{$(inner())}), bumped_types..., FunctionWrapper{Int, Tuple{Int}}, Base.GenericCondition{FuzzLock}])
     end
     if choice == 18
-        choices = Any[Threads.Atomic{Int}, :(Some{$(inner())}), :(Pair{$(inner()), $(inner())}),
-            :(NTuple{$(rand(rng, 1:6)), $(trim ? leaf() : inner())}), :(Base.ImmutableDict{Int, $(inner())})]
+        some, pair = :(Some{$(inner())}), :(Pair{$(inner()), $(inner())})
+        tuple = :(NTuple{$(rand(rng, 1:6)), $(trim ? leaf() : inner())})
+        t = inner()
+        # An ImmutableDict constructor can leave its key and value unset.
+        dict = rejected_when_unset(declared(t, self)) ? :(Pair{Int, $t}) : :(Base.ImmutableDict{Int, $t})
+        choices = Any[Threads.Atomic{Int}, some, pair, tuple, dict]
         # Omit C-backed values and the dynamically typed Box from stored trim fixtures.
         trim || append!(choices, Any[BigInt, Regex, Core.Box])
         return rand(rng, choices)
     end
-    # Sample wrapper fields directly too.
     choice == 19 && methods && !trim && return FunctionWrapper{Int, Tuple{Int}}
-    # Sample pointer-containing Union vectors directly (for spare-capacity and slice coverage).
     choice == 20 && return rand(rng, Any[Vector{Union{Cstring, Int}}, Vector{Union{Ptr{UInt}, UInt8}}])
     return leaf()
 end
@@ -243,6 +247,9 @@ function define_types!(rng, count; trim = false, methods = false)
         settable = bottom === nothing ? n : bottom - 1
         args = [Symbol(:a, j) for j in 1:settable]
         least = rand(rng, 0:settable)
+        # A field that a constructor can leave unset must not hold a value that the copy rejects.
+        rejected = findlast(j -> rejected_when_unset(declared(types[j], name)), 1:settable)
+        rejected === nothing || (least = max(least, rejected))
         constructors = [:($name($(args[1:k]...)) = new($(args[1:k]...))) for k in least:settable]
         Core.eval(@__MODULE__, Expr(:struct, mutable, name, Expr(:block, fields..., constructors...)))
         push!(family, Core.eval(@__MODULE__, name))
@@ -374,11 +381,13 @@ function value(env, @nospecialize(F), depth)
         end
         n = depth <= 0 ? 0 : rand(rng, 0:env.width)
         if ndims(F) == 1 && n > 0 && rand(rng) < 0.35
-            # Build via push! to exercise spare backing-Memory capacity (including tag-0 pointer Unions).
-            x = T[]
-            for _ in 1:n
-                push!(x, value(env, T, depth - 1))
+            # Base.deepcopy visits spare slots. Initialize the spare value before shrinking the vector.
+            x = Vector{T}(undef, n + 1)
+            for i in 1:n
+                x[i] = value(env, T, depth - 1)
             end
+            x[end] = x[1]
+            pop!(x)
         else
             x = ndims(F) == 1 ? Vector{T}(undef, n) : Matrix{T}(undef, 2, n)
             for i in eachindex(x)
@@ -392,12 +401,9 @@ function value(env, @nospecialize(F), depth)
             push!(env.pool, flat)
             x = reshape(flat, size(x))
         end
-        # From Julia 1.11, a vector can share the storage of another one from a later offset.
-        # Skip inline raw-pointer element types here: specialized_deepcopy deliberately skips slots
-        # outside reachable Array/Memory ranges, whereas Fuzz.check inspects the whole backing Memory
-        # (partial slices over inline raw-pointer Memory are checked explicitly in fuzz_cases.jl).
+        # Keep both the vector and its offset slice so the checker can verify their shared storage.
         if isdefined(Base, :Memory) && ndims(F) == 1 && length(x) >= 2 &&
-                !SpecializedDeepcopy._has_inline_raw_pointer(T) && rand(rng) < 0.25
+                !SpecializedDeepcopy._needs_visible_range(T) && rand(rng) < 0.25
             push!(env.pool, x)
             x = shifted(x)
         end
@@ -408,7 +414,7 @@ function value(env, @nospecialize(F), depth)
         for _ in 1:(depth <= 0 ? 0 : rand(rng, 0:env.width))
             x[value(env, keytype(F), 0)] = value(env, valtype(F), depth - 1)
         end
-        # Occasionally delete an entry to leave tombstones in the slot table.
+        # Leave a deleted slot for the dictionary copier.
         !isempty(x) && rand(rng) < 0.3 && delete!(x, first(keys(x)))
         push!(env.pool, x)
         return x
@@ -492,17 +498,18 @@ function struct_value(env, T, depth)
     return x
 end
 
-# Attempt `count` rewires between compatible objects; leave const fields, sets, big numbers and
-# wrappers intact. Picking a compatible candidate from the pool yields much higher alias/cycle density.
+# Replace edges with type-compatible objects already in the graph.
 function rewire!(env, count)
     rng = env.rng
     isempty(env.pool) && return
-    pick(pred) = (cs = filter(pred, env.pool); isempty(cs) ? nothing : rand(rng, cs))
+    function pick(T)
+        candidates = filter(o -> o isa T, env.pool)
+        return isempty(candidates) ? nothing : rand(rng, candidates)
+    end
     for _ in 1:count
         a = rand(rng, env.pool)
         if a isa Array
-            T = eltype(a)
-            b = pick(o -> o isa T)
+            b = pick(eltype(a))
             b === nothing && continue
             if ndims(a) == 0
                 a[] = b
@@ -512,12 +519,10 @@ function rewire!(env, count)
                 push!(a, b)
             end
         elseif a isa AbstractDict
-            V = valtype(a)
-            b = pick(o -> o isa V)
+            b = pick(valtype(a))
             b === nothing || (a[value(env, keytype(a), 0)] = b)
         elseif a isa Base.RefValue
-            T = eltype(a)
-            b = pick(o -> o isa T)
+            b = pick(eltype(a))
             b === nothing || (a[] = b)
         elseif a isa Union{FunctionWrapper, AbstractSet, BigInt}
             continue
@@ -526,8 +531,7 @@ function rewire!(env, count)
             mutable_fields = [j for j in 1:fieldcount(T) if !isconst(T, j)]
             isempty(mutable_fields) && continue
             j = rand(rng, mutable_fields)
-            F = fieldtype(T, j)
-            b = pick(o -> o isa F)
+            b = pick(fieldtype(T, j))
             b === nothing || setfield!(a, j, b, order(T, j)...)
         end
     end
@@ -560,40 +564,47 @@ const MemoryTypes = isdefined(Base, :GenericMemory) ? Base.GenericMemory : Union
     offset(x::Array) = Base.memoryrefoffset(getfield(x, :ref))
     # A vector that shares the storage of `x` from its second element on.
     shifted(x::Vector) = Base.wrap(Array, memoryref(getfield(getfield(x, :ref), :mem), 2), (length(x) - 1,))
+    # Inline elements with copy methods can have unreadable spare slots.
+    separate_copy(x::Array) = SpecializedDeepcopy._needs_visible_range(eltype(x)) &&
+        storage(x) !== nothing && (offset(x) != 1 || length(x) != length(storage(x)))
 else
     storage(::Array) = nothing
     offset(::Array) = 1
+    separate_copy(::Array) = false
 end
 
-# Optional fields with concrete, inline, immutable types without references or raw pointers are
-# copied by bits, matching SpecializedDeepcopy._copies_bits.
-bits_field(T, j) = j > fieldcount(T) - T.name.n_uninitialized &&
-    (F = fieldtype(T, j); isconcretetype(F) && !ismutabletype(F) && Base.allocatedinline(F) &&
-     Base.datatype_pointerfree(F) && !SpecializedDeepcopy._holds_raw_pointer(F))
+# Julia initializes the selector of an unset inline Union to its first member.
+function unset_type(@nospecialize(T), j)
+    j > fieldcount(T) - T.name.n_uninitialized && inline(T, j) || return nothing
+    F = fieldtype(T, j)
+    return F isa Union ? first(Base.uniontypes(F)) : F
+end
+
+# Generated values exclude raw pointers. An inline wrapper can still contain a pointer
+# alternative, making its unset representation unsafe to copy.
+function rejected_when_unset(@nospecialize(F))
+    F isa Type && inline_type(F) || return false
+    U = F isa Union ? first(Base.uniontypes(F)) : F
+    return SpecializedDeepcopy._holds_raw_pointer(U) && !SpecializedDeepcopy._is_raw_pointer(U)
+end
+# The type of a generated field type, or nothing while it names the type `name` being defined.
+mentions(ex, name) = ex === name || (ex isa Expr && any(arg -> mentions(arg, name), ex.args))
+declared(ex, name) = ex isa Expr ? (mentions(ex, name) ? nothing : Core.eval(@__MODULE__, ex)) : ex
 
 # Set and pre-1.11 IdSet store members in a backing dictionary.
 table(x::AbstractSet) = hasfield(typeof(x), :dict) ? getfield(x, :dict) : nothing
 
 """
-    check(x, y; bits_fields = true) -> Union{Nothing, String}
+    check(x, y; copier = specialized_deepcopy) -> Union{Nothing, String}
 
-Check generated graphs for type, value, alias and ownership mismatches. Return the first mismatch
-or `nothing`. Array Memory and offsets are tracked from Julia 1.11; wrapper pointers are checked
-against their conversion roots. Strings and big numbers are compared by value, and big numbers are
-tracked by identity; `shared_by_design` values may remain shared. A `Bumped` value must show that its
-copy method ran, except in a field that `y` copies by its bits (see `bits_field`): set `bits_fields` to
-false for a copy from Base.deepcopy, which has no such fields. Uninitialized inline bits can cause
-mismatches, so `generate` initializes them.
-
-A table or set with fixture keys (see `key_id`) is compared by pairing its entries by key ID, so its
-keys are compared like its values, also when a copy method changes them. Each key of a copied `Dict`
-or `IdDict`, and each member of a copied `IdSet`, must find its own entry. Two keys with one ID in an
-original table raise an error, because the checker cannot pair them.
+Return the first difference in values, aliases, or ownership. Fixture keys have stable IDs
+so their values can be paired even when copying changes the keys. Use `copier = deepcopy`
+to check Base's handling of optional inline fields and array backing storage.
 """
-function check(x, y; bits_fields = true)
+function check(x, y; copier = specialized_deepcopy)
     forward, backward = IdDict{Any, Any}(), IdDict{Any, Any}()
     try
-        compare(x, y, forward, backward, Any[], bits_fields)
+        compare(x, y, forward, backward, Any[], copier)
     catch e
         e isa Mismatch || rethrow()
         return e.message
@@ -606,7 +617,7 @@ end
 
 # Pair the entries of a table, or the members of a set, by key ID. Then compare both keys and values
 # through the identity maps, which find split and merged aliases. `entries` gives (key, value) pairs.
-function compare_paired(@nospecialize(x), @nospecialize(y), entries, forward, backward, path, bits_fields)
+function compare_paired(@nospecialize(x), @nospecialize(y), entries, forward, backward, path, copier)
     ids = Set{Any}()
     for (k, _) in entries(x)
         id = key_id(k)
@@ -623,8 +634,8 @@ function compare_paired(@nospecialize(x), @nospecialize(y), entries, forward, ba
         id = key_id(k)
         entry = get(copied, id, nothing)
         entry === nothing && fail(path, "the key with ID $(repr(id)) is missing")
-        compare(k, entry[1], forward, backward, [path; :key; id], bits_fields)
-        compare(v, entry[2], forward, backward, [path; id], bits_fields)
+        compare(k, entry[1], forward, backward, [path; :key; id], copier)
+        compare(v, entry[2], forward, backward, [path; id], copier)
     end
 end
 
@@ -644,7 +655,7 @@ end
 # The functions of the checker do not specialize on the values. The generated types are new in each
 # round, and compiling specializations for them took more than half of the time of a check (300 seeds
 # on Julia 1.12).
-function compare(@nospecialize(x), @nospecialize(y), forward, backward, path, bits_fields)
+function compare(@nospecialize(x), @nospecialize(y), forward, backward, path, copier)
     typeof(x) === typeof(y) || fail(path, "type $(typeof(x)) became $(typeof(y))")
     if isbits(x) || shared_by_design(x)
         x === y || fail(path, "$(repr(x)) became $(repr(y))")
@@ -672,42 +683,48 @@ function compare(@nospecialize(x), @nospecialize(y), forward, backward, path, bi
         # SimpleVector's `===` compares elements rather than storage identity.
         length(x) == length(y) || fail(path, "length $(length(x)) became $(length(y))")
         for i in 1:length(x)
-            compare(x[i], y[i], forward, backward, [path; i], bits_fields)
+            compare(x[i], y[i], forward, backward, [path; i], copier)
         end
         return
     end
     ismutable(x) && seen!(x, y, forward, backward, path) && return
     if x isa Array || x isa MemoryTypes
         size(x) == size(y) || fail(path, "size $(size(x)) became $(size(y))")
-        if x isa Array && storage(x) !== nothing
+        if x isa Array && storage(x) !== nothing && (copier === deepcopy || !separate_copy(x))
             offset(x) == offset(y) || fail([path; :mem], "offset $(offset(x)) became $(offset(y))")
             # Compare the whole backing Memory once, including elements outside this array.
-            compare(storage(x), storage(y), forward, backward, [path; :mem], bits_fields)
+            compare(storage(x), storage(y), forward, backward, [path; :mem], copier)
             return
         end
         for i in eachindex(x)
             assigned = isassigned(x, i)
             assigned == isassigned(y, i) || fail([path; i], "assigned $assigned became $(!assigned)")
-            assigned && compare(x[i], y[i], forward, backward, [path; i], bits_fields)
+            assigned && compare(x[i], y[i], forward, backward, [path; i], copier)
+        end
+    elseif x isa Base.ImmutableDict
+        # Iteration includes shadowed entries, while lookup returns only the newest.
+        length(x) == length(y) || fail(path, "length $(length(x)) became $(length(y))")
+        for (i, (entry, copied_entry)) in enumerate(zip(x, y))
+            compare(entry, copied_entry, forward, backward, [path; i], copier)
         end
     elseif x isa AbstractDict
         length(x) == length(y) || fail(path, "length $(length(x)) became $(length(y))")
         if any(k -> k isa FixtureKey, keys(x))
-            compare_paired(x, y, pairs, forward, backward, path, bits_fields)
+            compare_paired(x, y, pairs, forward, backward, path, copier)
         else
             # A scalar key is its own copy.
             for (k, v) in x
                 haskey(y, k) || fail(path, "the key $(repr(k)) is missing")
-                compare(v, y[k], forward, backward, [path; k], bits_fields)
+                compare(v, y[k], forward, backward, [path; k], copier)
             end
         end
         check_lookups(y, path)
     elseif x isa AbstractSet && table(x) !== nothing
-        compare(table(x), table(y), forward, backward, [path; :dict], bits_fields)
+        compare(table(x), table(y), forward, backward, [path; :dict], copier)
     elseif x isa AbstractSet
         length(x) == length(y) || fail(path, "length $(length(x)) became $(length(y))")
         if any(m -> m isa FixtureKey, x)
-            compare_paired(x, y, set -> ((m, nothing) for m in set), forward, backward, path, bits_fields)
+            compare_paired(x, y, set -> ((m, nothing) for m in set), forward, backward, path, copier)
         else
             for member in x
                 member in y || fail(path, "the member $(repr(member)) is missing")
@@ -716,14 +733,11 @@ function compare(@nospecialize(x), @nospecialize(y), forward, backward, path, bi
         check_lookups(y, path)
     elseif x isa FunctionWrapper
         getfield(x, :objT) === getfield(y, :objT) || fail(path, "the wrapped type changed")
-        compare(getfield(x, :obj), getfield(y, :obj), forward, backward, [path; :obj], bits_fields)
-        own = Base.unsafe_convert(Ref{getfield(y, :objT)}, getfield(y, :obj))
-        if getfield(y, :ptr) == C_NULL
-            # A cold wrapper may already have its object pointer; its first call sets both.
-            getfield(y, :objptr) in (C_NULL, own) || fail(path, "the copied wrapper points elsewhere")
-        else
-            getfield(x, :ptr) == getfield(y, :ptr) || fail(path, "the code pointer changed")
-            getfield(y, :objptr) == own || fail(path, "the copied wrapper does not point to its own root")
+        compare(x.obj, y.obj, forward, backward, [path; :obj], copier)
+        # A deferred wrapper may get a different code pointer on its first call.
+        if y.ptr != C_NULL || y.objptr != C_NULL
+            own = Base.unsafe_convert(Ref{y.objT}, y.obj)
+            y.objptr == own || fail(path, "the copied wrapper does not point to its own root")
         end
     else
         T = typeof(x)
@@ -732,10 +746,10 @@ function compare(@nospecialize(x), @nospecialize(y), forward, backward, path, bi
             defined == isdefined(y, j, order(T, j)...) || fail([path; fieldname(T, j)], "defined $defined became $(!defined)")
             defined || continue
             xj, yj = getfield(x, j, order(T, j)...), getfield(y, j, order(T, j)...)
-            if bits_fields && bits_field(T, j)
+            if copier === specialized_deepcopy && typeof(xj) === unset_type(T, j)
                 xj === yj || fail([path; fieldname(T, j)], "the bits of $(repr(xj)) became $(repr(yj))")
             else
-                compare(xj, yj, forward, backward, [path; fieldname(T, j)], bits_fields)
+                compare(xj, yj, forward, backward, [path; fieldname(T, j)], copier)
             end
         end
     end
@@ -782,6 +796,7 @@ function collect_mutables!(set, @nospecialize(x))
         # Include elements outside this array's slice of the backing Memory.
         collect_mutables!(set, storage(x))
     elseif x isa Array || x isa MemoryTypes
+        inline_type(eltype(x)) && return
         for i in eachindex(x)
             isassigned(x, i) && collect_mutables!(set, x[i])
         end

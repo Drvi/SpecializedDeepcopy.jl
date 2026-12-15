@@ -10,6 +10,7 @@ using SpecializedDeepcopy: SpecializedDeepcopy, PointerCopyError, specialized_de
 using FunctionWrappers: FunctionWrapper
 using LinearAlgebra: cholesky, ldiv!
 using PreallocationTools: DiffCache, get_tmp
+using Random: randperm
 using SharedArrays: SharedArray
 using SparseArrays: SparseArrays, sparse
 
@@ -24,7 +25,7 @@ struct Address
 end
 SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = Address(C_NULL)
 
-# A SharedArray element whose custom copier follows a pointer back to its owning SharedArray.
+# A test registry keeps the owning SharedArray alive while its elements are copied.
 struct SelfSharedAddress
     owner::Ptr{Cvoid}
 end
@@ -33,12 +34,10 @@ function SpecializedDeepcopy.specialized_deepcopy_internal(x::SelfSharedAddress,
     owner = SELF_SHARED_OWNERS[x.owner]
     copied = SpecializedDeepcopy.specialized_deepcopy_internal(owner, copies)
     addr = pointer_from_objref(copied)
-    SELF_SHARED_OWNERS[addr] = copied
     return SelfSharedAddress(addr)
 end
 
-# Inline pointer-containing struct, custom Memory{ClearedPtr} copier, and self-relocating pointer
-# element for randomized spare-capacity, partial-slice, and cyclic-Memory cases.
+# The pointer can be nested inside an inline Union field.
 struct WrappedCstr
     value::Union{Cstring, Int}
 end
@@ -59,20 +58,16 @@ struct MemSelfPtr
 end
 const MEM_SELF_OWNERS = Dict{Ptr{Cvoid}, Any}()
 function SpecializedDeepcopy.specialized_deepcopy_internal(x::MemSelfPtr, copies)
-    owner = get(MEM_SELF_OWNERS, x.owner, nothing)
-    owner === nothing && return MemSelfPtr(C_NULL)
-    copied = SpecializedDeepcopy.specialized_deepcopy_internal(owner, copies)
-    addr = pointer_from_objref(copied)
-    MEM_SELF_OWNERS[addr] = copied
-    return MemSelfPtr(addr)
+    x.owner == C_NULL && return x
+    copied = SpecializedDeepcopy.specialized_deepcopy_internal(MEM_SELF_OWNERS[x.owner], copies)
+    return MemSelfPtr(pointer_from_objref(copied))
 end
 
-# A mutable node for randomized SimpleVector cycles.
 mutable struct SvecHolder
     sv::Core.SimpleVector
 end
 
-# Counting inline callable for randomized FunctionWrapper (ref, fw) cycle checks.
+# Each traversal of the inline callable increments the counter.
 const INLINE_COUNT = Ref(0)
 struct CountingInlineCallable
     box::Vector{Any}
@@ -108,7 +103,7 @@ function checked!(reports, value; base = true, check = true, contract = (x, y) -
     end
     if base
         b = deepcopy(value)
-        check && note!(reports, "Base.deepcopy", Fuzz.check(value, b; bits_fields = false))
+        check && note!(reports, "Base.deepcopy", Fuzz.check(value, b; copier = deepcopy))
         note!(reports, "Base.deepcopy", contract(value, b))
     end
     return copied
@@ -282,18 +277,19 @@ function shared_arrays(rng)
                 e isa PointerCopyError || rethrow()
             end
         end
-        # Self-referential custom element copier must find the registered SharedArray copy.
         self_sa = SharedArray{SelfSharedAddress}(n; pids = [1])
         self_addr = pointer_from_objref(self_sa)
         SELF_SHARED_OWNERS[self_addr] = self_sa
-        fill!(self_sa, SelfSharedAddress(self_addr))
-        copied_sa = specialized_deepcopy(self_sa)
-        expected_addr = pointer_from_objref(copied_sa)
-        if copied_sa.id == self_sa.id || !all(a -> a.owner == expected_addr, copied_sa)
-            push!(reports, "copy: self-referential SharedArray element did not relocate to copied SharedArray")
+        try
+            fill!(self_sa, SelfSharedAddress(self_addr))
+            copied_sa = specialized_deepcopy(self_sa)
+            expected_addr = pointer_from_objref(copied_sa)
+            if copied_sa.id == self_sa.id || !all(a -> a.owner == expected_addr, copied_sa)
+                push!(reports, "copy: SharedArray elements lost their reference to the copied array")
+            end
+        finally
+            delete!(SELF_SHARED_OWNERS, self_addr)
         end
-        delete!(SELF_SHARED_OWNERS, self_addr)
-        delete!(SELF_SHARED_OWNERS, expected_addr)
         return reports
     end)
 end
@@ -342,16 +338,14 @@ function cholmod_workspaces(rng)
     end)
 end
 
-# Randomized pointer-union Array spare capacity, popped slots, ordered/shuffled slices,
-# custom Memory{ClearedPtr} copiers, and cyclic element copiers back to backing Memory.
+# These arrays expose different parts of pointer-containing storage.
 function pointer_array_slices(rng)
     n = rand(rng, 2:8)
     addr = Ptr{Cvoid}(UInt(rand(rng, 1:1000) * 16))
-    perm = sortperm([rand(rng) for _ in 1:n])
+    perm = randperm(rng, n)
     view_len = rand(rng, 1:(n - 1))
     return Case("pointer array spare capacity and slices", function ()
         reports = String[]
-        # push!/pop! on Union{Cstring, Int}, Union{Ptr{Cvoid}, UInt8}, WrappedCstr
         for (U, mk, ptr_val) in (
                 (Union{Cstring, Int}, i -> i, reinterpret(Cstring, C_NULL)),
                 (Union{Ptr{Cvoid}, UInt8}, i -> UInt8(i), addr),
@@ -374,7 +368,6 @@ function pointer_array_slices(rng)
             c2 == v && c2 !== c || push!(reports, "copy of the copy: popped $U vector did not match")
         end
         @static if isdefined(Base, :Memory)
-            # Random permutation of 1-element slices over a shared Memory{Union{Cstring, Int}}.
             mem = Memory{Union{Cstring, Int}}(undef, n)
             for i in 1:n
                 mem[i] = i
@@ -386,15 +379,11 @@ function pointer_array_slices(rng)
                 push!(reports, "copy: shuffled slices did not copy visible values independently")
             end
             haskey(copies, SpecializedDeepcopy._PARTIAL_MEMORY) && push!(reports, "copy: partial-memory key was not removed from copies")
-            # Hidden pointer slot: visible-only succeeds, (visible, mem) rejects.
-            hidden_mem = Memory{Union{Cstring, Int}}(undef, n)
-            for i in 1:(n - 1)
-                hidden_mem[i] = i
-            end
-            hidden_mem[n] = reinterpret(Cstring, C_NULL)
-            vis = Base.wrap(Array, memoryref(hidden_mem, 1), (n - 1,))
-            specialized_deepcopy(vis) == Union{Cstring, Int}[1:(n - 1)...] || push!(reports, "copy: visible prefix failed")
-            for pair in ((vis, hidden_mem), (hidden_mem, vis))
+            # Only a separate Memory root exposes the last slot.
+            mem[n] = reinterpret(Cstring, C_NULL)
+            visible = Base.wrap(Array, memoryref(mem), (n - 1,))
+            specialized_deepcopy(visible) == 1:(n - 1) || push!(reports, "copy: visible prefix changed")
+            for pair in ((visible, mem), (mem, visible))
                 try
                     specialized_deepcopy(pair)
                     push!(reports, "copy: hidden pointer reachable via Memory was copied")
@@ -402,7 +391,7 @@ function pointer_array_slices(rng)
                     e isa PointerCopyError || rethrow()
                 end
             end
-            # Custom Memory{ClearedPtr} copier runs for both exact-capacity and push! spare-capacity vectors.
+            # Both array sizes must dispatch to the custom Memory copier.
             exact = [ClearedPtr(addr) for _ in 1:n]
             pushed = ClearedPtr[]
             for _ in 1:n
@@ -412,7 +401,7 @@ function pointer_array_slices(rng)
                 c = specialized_deepcopy(vec)
                 all(p -> p.address == C_NULL, c) || push!(reports, "copy: custom Memory{ClearedPtr} copier did not run")
             end
-            # Partial view over Memory{MemSelfPtr} whose element copier follows pointer back to Memory.
+            # An element points back to the full Memory, beyond the visible slice.
             reloc = Memory{MemSelfPtr}(undef, n)
             reloc_addr = pointer_from_objref(reloc)
             MEM_SELF_OWNERS[reloc_addr] = reloc
@@ -420,21 +409,23 @@ function pointer_array_slices(rng)
                 reloc[i] = isodd(i) ? MemSelfPtr(reloc_addr) : MemSelfPtr(C_NULL)
             end
             part = Base.wrap(Array, memoryref(reloc, 1), (view_len,))
-            copied_part = specialized_deepcopy(part)
-            copied_addr = copied_part[1].owner
-            copied_owner = get(MEM_SELF_OWNERS, copied_addr, nothing)
-            if copied_part.ref.mem === reloc || copied_owner === nothing || copied_owner === reloc ||
-                    !all(i -> copied_part[i].owner == (isodd(i) ? copied_addr : C_NULL), 1:view_len)
-                push!(reports, "copy: self-relocating Memory{MemSelfPtr} partial view failed")
+            try
+                copies = IdDict{Any, Any}()
+                copied_part = specialized_deepcopy(part, copies)
+                copied_owner = copies[reloc]
+                copied_addr = pointer_from_objref(copied_owner)
+                if copied_part.ref.mem === reloc || copied_owner === reloc ||
+                        !all(i -> copied_part[i].owner == (isodd(i) ? copied_addr : C_NULL), 1:view_len)
+                    push!(reports, "copy: slice elements lost their reference to the copied Memory")
+                end
+            finally
+                delete!(MEM_SELF_OWNERS, reloc_addr)
             end
-            delete!(MEM_SELF_OWNERS, reloc_addr)
-            delete!(MEM_SELF_OWNERS, copied_addr)
         end
         return reports
     end)
 end
 
-# Cycles through Core.SimpleVector paired with Bumped elements, plus the empty Core.svec() singleton.
 function simplevector_cycles(rng)
     n = rand(rng, 1:4)
     pos = rand(rng, 1:(n + 1))
@@ -447,14 +438,7 @@ function simplevector_cycles(rng)
         sv = Core.svec(elems...)
         node.sv = sv
         for root in (sv, (sv, node), (node, sv))
-            copied = specialized_deepcopy(root)
-            c_sv = root isa Core.SimpleVector ? copied : (root[1] isa Core.SimpleVector ? copied[1] : copied[2])
-            c_node = c_sv[pos]
-            c_node !== node && c_node.sv === c_sv || push!(reports, "copy: SimpleVector cycle identity was not preserved")
-            for i in 1:length(sv)
-                i == pos && continue
-                c_sv[i] === Fuzz.bumped(sv[i]) || push!(reports, "copy: Bumped element $i in SimpleVector had wrong value")
-            end
+            checked!(reports, root; base = false)
         end
         empty_copies = IdDict{Any, Any}()
         specialized_deepcopy(Core.svec(), empty_copies) === Core.svec() && isempty(empty_copies) ||
@@ -463,7 +447,6 @@ function simplevector_cycles(rng)
     end)
 end
 
-# Inline callable holding a reference back to its FunctionWrapper, tested in all root orders.
 function inline_wrapper_cycles(rng)
     gain = rand(rng, 1:9)
     return Case("inline callable FunctionWrapper cycles", function ()
@@ -486,7 +469,6 @@ function inline_wrapper_cycles(rng)
     end)
 end
 
-# Non-isbits inline structs with custom copy methods inside Unions, including Base.IdSet on 1.11+.
 function union_custom_methods(rng)
     n = rand(rng, 1:5)
     vals = Union{Nothing, Fuzz.Bumped}[rand(rng, Bool) ? nothing : Fuzz.Bumped(i) for i in 1:n]
@@ -501,10 +483,9 @@ function union_custom_methods(rng)
     end
     return Case("inline Union custom copy methods", function ()
         reports = String[]
-        v = Union{Nothing, Fuzz.Bumped}[]
-        for x in vals
-            push!(v, x)
-        end
+        # Keep a valid inline value in the spare slot inspected by Base.deepcopy.
+        v = [vals; last(vals)]
+        pop!(v)
         d = Dict{Int, Union{Nothing, Fuzz.Bumped}}(i => vals[i] for i in eachindex(vals))
         s = Base.IdSet{Union{Nothing, Fuzz.Bumped}}(vals)
         checked!(reports, (v, d))

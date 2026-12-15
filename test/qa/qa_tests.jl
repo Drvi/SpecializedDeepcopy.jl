@@ -1,16 +1,23 @@
 # Aqua checks the package; JET checks package definitions and representative extension calls.
-# runtests.jl uses a separate environment to keep these tools out of the main test dependencies,
-# and skips these checks on Julia prereleases.
-using SpecializedDeepcopy
-using FunctionWrappers: FunctionWrapper
-using PreallocationTools: DiffCache
-using SharedArrays: SharedArray
-using SparseArrays: SparseArrays
-using Test
-import Aqua, JET
+# test/qa/Project.toml keeps these tools out of the main test dependencies; test/runtests.jl
+# skips this environment on Julia prereleases where JET is unsupported.
 
-@testset "Aqua and JET" begin
+@testitem "Aqua" tags = [:qa] begin
+    using FunctionWrappers: FunctionWrapper
+    using PreallocationTools: DiffCache
+    using SharedArrays: SharedArray
+    using SparseArrays: SparseArrays
+    import Aqua
     Aqua.test_all(SpecializedDeepcopy)
+end
+
+@testitem "JET" tags = [:qa] begin
+    using FunctionWrappers: FunctionWrapper
+    using PreallocationTools: DiffCache
+    using SharedArrays: SharedArray
+    using SparseArrays: SparseArrays
+    import JET
+
     JET.test_package(SpecializedDeepcopy; target_modules = (SpecializedDeepcopy,))
     # JET 0.9 cannot analyze extensions as packages; check representative calls instead.
     extension = Base.get_extension(SpecializedDeepcopy, :SpecializedDeepcopyFunctionWrappersExt)

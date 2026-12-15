@@ -308,6 +308,66 @@ struct UnsetPair
     UnsetPair(id) = new(id)
 end
 
+# An unset inline union selects A, whose own union tag can be uninitialized.
+struct InlineUnionA
+    value::Union{Int8, UInt8}
+end
+struct InlineUnionB
+    value::Union{Float32, Int32}
+end
+SpecializedDeepcopy.specialized_deepcopy_internal(::InlineUnionA, copies) = error("read a potentially unset InlineUnionA")
+SpecializedDeepcopy.specialized_deepcopy_internal(x::InlineUnionB, copies) = InlineUnionB(zero(x.value))
+struct InlineUnionPtr
+    value::Union{Int8, Ptr{Cvoid}}
+end
+mutable struct MutableUnsetMixedUnion
+    id::Int
+    pair::Union{InlineUnionA, InlineUnionPtr}
+    MutableUnsetMixedUnion(id) = new(id)
+    MutableUnsetMixedUnion(id, pair) = new(id, pair)
+end
+mutable struct MutableUnsetInlineUnion
+    id::Int
+    pair::Union{InlineUnionA, InlineUnionB}
+    MutableUnsetInlineUnion(id) = new(id)
+    MutableUnsetInlineUnion(id, pair) = new(id, pair)
+end
+struct ImmutableUnsetInlineUnion
+    id::Int
+    pair::Union{InlineUnionA, InlineUnionB}
+    ImmutableUnsetInlineUnion(id) = new(id)
+    ImmutableUnsetInlineUnion(id, pair) = new(id, pair)
+end
+
+struct TrimNativeHandle end
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{TrimNativeHandle}, copies) = Ptr{TrimNativeHandle}(C_NULL)
+struct TrimNativeHolder
+    ptr::Ptr{TrimNativeHandle}
+end
+# Five distinct methods exercise dispatch beyond Julia’s usual four-member union split.
+struct TrimHandle1 end
+struct TrimHandle2 end
+struct TrimHandle3 end
+struct TrimHandle4 end
+struct TrimHandle5 end
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{TrimHandle1}, copies) = Ptr{TrimHandle1}(C_NULL)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{TrimHandle2}, copies) = Ptr{TrimHandle2}(C_NULL)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{TrimHandle3}, copies) = Ptr{TrimHandle3}(C_NULL)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{TrimHandle4}, copies) = Ptr{TrimHandle4}(C_NULL)
+SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{TrimHandle5}, copies) = Ptr{TrimHandle5}(C_NULL)
+struct TrimFivePointers
+    ptr::Union{Ptr{TrimHandle1}, Ptr{TrimHandle2}, Ptr{TrimHandle3}, Ptr{TrimHandle4}, Ptr{TrimHandle5}}
+end
+
+# An immutable struct whose undefined optional reference field precedes an unhandled raw-pointer field.
+struct PrefixBeforePtr
+    id::Int
+    weights::Vector{Float64}
+    ptr::Ptr{Cvoid}
+    PrefixBeforePtr(id) = new(id)
+    PrefixBeforePtr(id, weights, ptr) = new(id, weights, ptr)
+end
+
 # Recursive Union fields may end in `nothing` or a raw pointer; only the latter is rejected.
 # The mutable fixture also exercises a const field.
 mutable struct Tricky

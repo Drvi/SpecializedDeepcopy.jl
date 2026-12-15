@@ -1,7 +1,7 @@
 # Separate --trim=safe builds prevent shared compiled code from hiding missing specializations.
 # Trim builds do not link or run these probes; main.jl checks trimmed execution.
-# build.jl discovers definitions named `shape_*` or `failing_shape_*`.
-# `failing_shape_*` expects rejection, except for version overrides in runtests.jl.
+# test/trim/trim_tests.jl compiles each `shape_*` or `failing_shape_*` probe in its own test item.
+# `failing_shape_*` expects rejection, except for version overrides in TrimSetup.
 include(joinpath(@__DIR__, "..", "fuzz.jl"))
 using BlockArrays: BlockedArray
 using FunctionWrappers: FunctionWrapper
@@ -166,7 +166,9 @@ shape_tuple_of_mutable_structs() = ((Owner(0.0), Owner(1.0)),)
 shape_named_tuple_with_mutable_struct() = ((owner = Owner(0.0),),)
 shape_struct_with_matrix_field() = ([Block([1.0 2.0; 3.0 4.0])],)
 shape_bitvector() = (BitVector([true, false]),)
-shape_methods_without_inline() = (Registry(Owner(0.0)), OwnerIndex([Owner(0.0)]), SharedDevice(SharedHandle(Ptr{Cvoid}(UInt(0x1000))), 1.0))
+shape_methods_without_inline() = (Registry(Owner(0.0)), OwnerIndex([Owner(0.0)]), SharedDevice(SharedHandle(Ptr{Cvoid}(UInt(0x1000))), 1.0),
+    TrimNativeHolder(Ptr{TrimNativeHandle}(UInt(0x1000))), (Ptr{TrimNativeHandle}(UInt(0x1000)), 1),
+    TrimFivePointers(Ptr{TrimHandle3}(UInt(0x1000))))
 
 # Baseline cases that Base.deepcopy also handles under --trim.
 shape_struct_with_string_field() = ([Labelled("owner", 1)],)

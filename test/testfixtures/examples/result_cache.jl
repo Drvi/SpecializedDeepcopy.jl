@@ -2,7 +2,7 @@
 # rejects: a field copy of a WeakRef bypasses the garbage collector's registration. A method that
 # starts an empty table gives the copy its own cache. Wrappers that share a table share its copy.
 #
-# Run this file alone from the package directory: julia --project test/examples/result_cache.jl
+# Run this file alone from the package directory: julia --project test/testfixtures/examples/result_cache.jl
 # The test suite includes this file and calls test_result_cache().
 using SpecializedDeepcopy
 using Test

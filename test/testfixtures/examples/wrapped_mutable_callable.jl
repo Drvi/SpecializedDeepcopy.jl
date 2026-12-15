@@ -3,14 +3,14 @@
 # original callable, so calls on the copy use and change the state of the original. With the
 # FunctionWrappers extension, specialized_deepcopy points the copy at its own callable.
 #
-# Run this file alone from the package directory: julia --project test/examples/wrapped_mutable_callable.jl
+# Run this file alone from the package directory: julia --project test/testfixtures/examples/wrapped_mutable_callable.jl
 # The test suite includes this file and calls test_wrapped_mutable_callable().
 if abspath(PROGRAM_FILE) == (@__FILE__) && Base.find_package("FunctionWrappers") === nothing
     # The package lists FunctionWrappers as a weak dependency only, so a direct run adds it to a
     # temporary environment.
     import Pkg
     Pkg.activate(; temp = true, io = devnull)
-    Pkg.develop(path = dirname(dirname(@__DIR__)); io = devnull)
+    Pkg.develop(path = dirname(dirname(dirname(@__DIR__))); io = devnull)
     Pkg.add("FunctionWrappers"; io = devnull)
 end
 using SpecializedDeepcopy

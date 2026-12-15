@@ -1,44 +1,68 @@
-# Included by runtests.jl, which defines run_outcome.
+@testitem "pointer copy methods in fields" begin
+    using TypesSetup, DeepcopyInternalMethodsSetup
 
-using LinearAlgebra: lu
-
-# A SharedArray element type that holds a raw pointer. The copy does not own the target, so the method
-# gives it a null pointer.
-const ADDRESS_COPY_CALLS = Ref(0)
-struct Address
-    pointer::Ptr{Cvoid}
-end
-SpecializedDeepcopy.specialized_deepcopy_internal(x::Address, copies) = (ADDRESS_COPY_CALLS[] += 1; Address(C_NULL))
-
-# A bare Ptr{NativeHandle} with a user-defined copier must run for SharedArray too.
-struct NativeHandle end
-const NATIVE_PTR_CALLS = Ref(0)
-SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{NativeHandle}, copies) = (NATIVE_PTR_CALLS[] += 1; Ptr{NativeHandle}(C_NULL))
-
-# Ambiguous Ptr methods must raise MethodError (not ErrorException from `which`), matching Vector.
-abstract type AbstractAmbiguousHandle end
-struct AmbiguousHandle <: AbstractAmbiguousHandle end
-SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{<:AbstractAmbiguousHandle}, ::IdDict{Any, Any}) = Ptr{AmbiguousHandle}(C_NULL)
-SpecializedDeepcopy.specialized_deepcopy_internal(::Ptr{AmbiguousHandle}, ::Any) = Ptr{AmbiguousHandle}(C_NULL)
-
-# A SharedArray element whose custom copier follows a pointer back to its owning SharedArray.
-struct SelfRefSharedAddress
-    owner::Ptr{Cvoid}
-end
-const SHARED_SELF_OWNERS = Dict{Ptr{Cvoid}, Any}()
-const SHARED_SELF_CALLS = Ref(0)
-function SpecializedDeepcopy.specialized_deepcopy_internal(x::SelfRefSharedAddress, copies)
-    SHARED_SELF_CALLS[] += 1
-    owner = SHARED_SELF_OWNERS[x.owner]
-    copied_owner = specialized_deepcopy_internal(owner, copies)
-    addr = pointer_from_objref(copied_owner)
-    SHARED_SELF_OWNERS[addr] = copied_owner
-    return SelfRefSharedAddress(addr)
+    raw_native = Ptr{NativeHandle}(UInt(0x1000))
+    NATIVE_PTR_CALLS[] = 0
+    @test specialized_deepcopy((raw_native, 1)) === (Ptr{NativeHandle}(C_NULL), 1)
+    @test specialized_deepcopy((ptr = raw_native,)) === (ptr = Ptr{NativeHandle}(C_NULL),)
+    @test specialized_deepcopy(Some(raw_native)) === Some(Ptr{NativeHandle}(C_NULL))
+    @test specialized_deepcopy(NativePtrStruct(raw_native)) === NativePtrStruct(Ptr{NativeHandle}(C_NULL))
+    @test NATIVE_PTR_CALLS[] == 4
+    # These fields have no flag to distinguish an initialized pointer from unset bytes.
+    @test_throws PointerCopyError(Base.RefValue{Ptr{NativeHandle}}, :x) specialized_deepcopy(Ref(raw_native))
+    @test_throws PointerCopyError(Base.RefValue{Ptr{NativeHandle}}, :x) specialized_deepcopy(Base.RefValue{Ptr{NativeHandle}}())
+    @test_throws PointerCopyError(LazyNativeHandle, :ptr) specialized_deepcopy(LazyNativeHandle(1))
+    native_box = NativePtrStruct(raw_native)
+    for T in (LazyNativeBox, ImmutableLazyNativeBox)
+        @test_throws PointerCopyError(T, :box) specialized_deepcopy(T(1))
+        @test_throws PointerCopyError(T, :box) specialized_deepcopy(T(1, native_box))
+    end
+    @test_throws PointerCopyError(Base.RefValue{NativePtrStruct}, :x) specialized_deepcopy(Ref(native_box))
+    # An unset Union field reads as the first member of its Union, so only values of that member raise.
+    @test first(Base.uniontypes(fieldtype(LazyNativeUnion, :handle))) === Ptr{NativeHandle}
+    for Lazy in (LazyNativeUnion, ImmutableLazyNativeUnion)
+        @test_throws PointerCopyError(Lazy, :handle) specialized_deepcopy(Lazy(1))
+        @test_throws PointerCopyError(Lazy, :handle) specialized_deepcopy(Lazy(1, raw_native))
+        @test specialized_deepcopy(Lazy(1, 0x05)).handle === 0x05
+    end
+    @test specialized_deepcopy(LazyMaybeNativeBox(1)).box === nothing
+    @test !isdefined(specialized_deepcopy(LazyAbstractPtr(1)), :ptr)
+    @test NATIVE_PTR_CALLS[] == 4
+    @test specialized_deepcopy(LazyMaybeNativeBox(1, native_box)).box === NativePtrStruct(Ptr{NativeHandle}(C_NULL))
+    @test specialized_deepcopy(LazyAbstractPtr(1, raw_native)).ptr === Ptr{NativeHandle}(C_NULL)
+    @test NATIVE_PTR_CALLS[] == 6
+    # Julia boxes large unions even when every member could be stored inline on its own.
+    pointers = Union{ntuple(i -> Ptr{TaggedNativeHandle{i}}, 256)...}
+    P = first(Base.uniontypes(pointers))
+    @test !isdefined(specialized_deepcopy(Ref{pointers}()), :x)
+    @test specialized_deepcopy(Ref{pointers}(P(UInt(1))))[] === P(C_NULL)
+    # A type token stored inline has no address to copy.
+    token = Some{Type{Union{}}}(Union{})
+    @test specialized_deepcopy(Ref(token))[] === token
+    # An omitted inline struct can contain both an invalid inner tag and an address.
+    @test_throws PointerCopyError(Base.RefValue{MaybePointer}, :x) specialized_deepcopy(Ref(MaybePointer(nothing)))
+    box_message = sprint(showerror, PointerCopyError(LazyNativeBox, :box))
+    @test occursin("field `box` of type $NativePtrStruct", box_message) && occursin("uninitialized address", box_message)
+    union_message = sprint(showerror, PointerCopyError(LazyNativeUnion, :handle))
+    @test occursin("unset field can look like $(Ptr{NativeHandle})", union_message)
+    raw_amb = Ptr{AmbiguousHandle}(UInt(0x1000))
+    @test_throws MethodError specialized_deepcopy((raw_amb,))
+    @test_throws PointerCopyError(Base.RefValue{Ptr{AmbiguousHandle}}, :x) specialized_deepcopy(Ref(raw_amb))
+    cyc_owner = CyclicNativePtrOwner(Ptr{CyclicNativeHandle}(C_NULL))
+    cyc_ptr = Ptr{CyclicNativeHandle}(pointer_from_objref(cyc_owner))
+    cyc_owner.ptr = cyc_ptr
+    CYCLIC_NATIVE_OWNERS[cyc_ptr] = cyc_owner
+    try
+        copied_cyc = specialized_deepcopy(cyc_owner)
+        @test copied_cyc !== cyc_owner && copied_cyc.ptr == Ptr{CyclicNativeHandle}(pointer_from_objref(copied_cyc))
+    finally
+        delete!(CYCLIC_NATIVE_OWNERS, cyc_ptr)
+    end
 end
 
 # Base and the standard libraries define Base.deepcopy_internal for some of their types. The package
 # copies each of those types as Base.deepcopy does, with a method of its own or by calling Base's.
-@testset "deepcopy_internal methods of Base and the standard libraries" begin
+@testitem "deepcopy_internal methods of Base and stdlib inventory" begin
     # The methods of Base and every standard library, by module and type names, for each Julia
     # version. A fresh process loads every standard library, then marks each method whose types the
     # package does not handle. A Julia version without a list fails, so that its methods get a review.
@@ -146,6 +170,11 @@ end
         end
     end
     unlock(held)
+end
+
+@testitem "deepcopy_internal methods of SparseArrays" begin
+    using LinearAlgebra: cholesky, ldiv!, lu
+    using SparseArrays: SparseArrays, sparse
 
     # A CHOLMOD workspace that holds buffers from a solve. Both implementations give a repeated
     # workspace one new, empty copy, which solves with buffers of its own.
@@ -194,6 +223,11 @@ end
             @test_throws PointerCopyError specialized_deepcopy(make())
         end
     end
+end
+
+@testitem "deepcopy_internal methods of SharedArrays" begin
+    using SpecializedDeepcopySetup, DeepcopyInternalMethodsSetup
+    using SharedArrays: SharedArray
 
     # A SharedArray gets a new shared segment, also when several references reach it.
     array = SharedArray{Float64}(4; pids = [1])
@@ -215,8 +249,6 @@ end
     empty_pointers = SharedArray{Ptr{Float64}}(0; pids = [1])
     copied_empty_ptrs = specialized_deepcopy(empty_pointers)
     @test isempty(copied_empty_ptrs) && copied_empty_ptrs.id != empty_pointers.id
-    # Custom methods on bare Ptr{NativeHandle} must run for SharedArray too, and ambiguous Ptr
-    # methods must throw MethodError just like Vector.
     native_ptrs = SharedArray{Ptr{NativeHandle}}(2; pids = [1])
     fill!(native_ptrs, Ptr{NativeHandle}(UInt(0x1000)))
     NATIVE_PTR_CALLS[] = 0
@@ -232,8 +264,7 @@ end
     @test ADDRESS_COPY_CALLS[] == length(addresses)
     @test copied === again && copied.id != addresses.id
     @test all(a -> a.pointer == C_NULL, copied) && all(a -> a.pointer != C_NULL, addresses)
-    # A custom element copier that follows a pointer back to its owning SharedArray must find the
-    # registered copy instead of recursing infinitely.
+    # Follow the back-reference through the element to the new segment.
     self_shared = SharedArray{SelfRefSharedAddress}(1; pids = [1])
     self_addr = pointer_from_objref(self_shared)
     SHARED_SELF_OWNERS[self_addr] = self_shared

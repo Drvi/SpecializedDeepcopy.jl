@@ -1,10 +1,6 @@
 name: Nightly
-# Active release-branch nightlies catch upcoming patch releases (which do not get prerelease
-# tags) and backports between betas/RCs; `pre` tracks the latest tagged prerelease automatically
-# when a new minor opens. Master (`nightly`) is omitted as too volatile for day-to-day tracking.
 on:
   schedule:
-    # 03:23 UTC: GitHub can delay or drop scheduled runs at the start of an hour, when its load peaks.
     - cron: '23 3 * * *'
   workflow_dispatch:
 jobs:
@@ -14,6 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Release-branch nightlies include backports between tags.
         version: ["1.10-nightly", "1.13-nightly", "1.14-nightly", "pre"]
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:

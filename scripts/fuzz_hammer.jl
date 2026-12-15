@@ -99,8 +99,8 @@ end
 using SpecializedDeepcopy
 using Random: Xoshiro
 # The test suite includes this file into a module that already imports the suite's Fuzz and FuzzCases.
-isdefined(@__MODULE__, :Fuzz) || include(joinpath(dirname(@__DIR__), "test", "fuzz.jl"))
-isdefined(@__MODULE__, :FuzzCases) || include(joinpath(dirname(@__DIR__), "test", "fuzz_cases.jl"))
+isdefined(@__MODULE__, :Fuzz) || include(joinpath(dirname(@__DIR__), "test", "testfixtures", "fuzz.jl"))
+isdefined(@__MODULE__, :FuzzCases) || include(joinpath(dirname(@__DIR__), "test", "testfixtures", "fuzz_cases.jl"))
 
 const ROUND_SECONDS = 120
 const PROGRESS_EVERY = 25
@@ -193,7 +193,7 @@ function exercise(family, with_base, layout, seed; record = stage -> nothing)
             enter("Base.deepcopy")
             based = deepcopy(value)
             enter("check of Base.deepcopy")
-            note("Base.deepcopy", Fuzz.check(value, based; bits_fields = false))
+            note("Base.deepcopy", Fuzz.check(value, based; copier = deepcopy))
         end
         # Check wrapper calls after a full GC. Dropping the input reference does not prove it was
         # collected. Without wrappers, a GC of the young generation still walks the new objects of the

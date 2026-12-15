@@ -1,0 +1,5 @@
+name = "TypesSetup"
+uuid = "4f96573b-304d-4ef5-a847-a3debf7a9550"
+
+[deps]
+SpecializedDeepcopy = "d9f839d0-568b-4a2d-afd8-98575451154f"

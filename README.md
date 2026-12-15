@@ -1,10 +1,8 @@
 # SpecializedDeepcopy
 
-`specialized_deepcopy(x)` generates copy code for concrete types so suitable object graphs can be copied in programs built with `juliac --trim=safe`. `Base.deepcopy` uses runtime dispatch that the trim verifier rejects. Because `specialized_deepcopy` specializes on every type, expect longer compile times and larger code than with `Base.deepcopy`.
+`specialized_deepcopy(x)` copies a Julia object graph while preserving its types, aliases and cycles. It generates copy code for concrete types, so a program built with `juliac --trim=safe` can copy graphs that would require runtime dispatch with `Base.deepcopy`. Each new concrete type can require another compiled method. Pointer-backed types need an explicit ownership policy.
 
-The target contract is **`Base.deepcopy` with stricter pointer handling**: preserve types, values, aliases and cycles, with an explicit ownership policy for pointer-backed state. The current implementation has the non-pointer differences listed below.
-
-Supports Julia 1.10–1.13. Trim tests require Julia 1.12 or later. CI also tests daily against Julia's active release-branch nightlies (`1.10-nightly`, `1.13-nightly`, `1.14-nightly`) and `pre` across Linux, macOS, and Windows, though not against `nightly` (`master`) itself.
+Supports Julia 1.10–1.13. Trim tests require Julia 1.12 or later.
 
 ## Usage
 
@@ -25,7 +23,7 @@ inputs, outputs = specialized_deepcopy((weights, weights))
 @assert inputs === outputs && inputs !== weights
 ```
 
-To preserve sharing between values that you cannot put in one tuple, pass the same `IdDict{Any,Any}` to several calls. It maps each original to its copy:
+To preserve sharing between values that you cannot put in one tuple, pass the same `IdDict{Any,Any}` to several calls. It maps each original to its copy.
 
 ```julia
 weights = [1.0, 2.0]
@@ -35,60 +33,71 @@ outputs = specialized_deepcopy((weights,), copies)
 @assert outputs[1] === inputs
 ```
 
-Each call completes the copied dictionaries of that call whose keys can change during the copy; see [Different from Base.deepcopy](#different-from-basedeepcopy). If a call throws, `copies` holds unfinished copies, so do not pass it to another call. [Custom copy methods](#custom-copy-methods) extend `specialized_deepcopy_internal`, which copies the values inside a call.
-
-Do not mutate the input graph during copying.
+Keep the input graph unchanged during a copy. If a call throws, discard its `copies` dictionary because it can contain unfinished objects.
 
 ## Differences from Base.deepcopy
 
-| Value | `Base.deepcopy` | `specialized_deepcopy` |
-| --- | --- | --- |
-| Raw pointer (`Ptr`, `Cstring`, `Cwstring`, `Core.LLVMPtr`) | Copies the address unchanged | Throws `PointerCopyError` unless an enclosing type's method handles ownership |
-| `WeakRef` | Copies its fields | Throws `PointerCopyError`; field copying bypasses GC registration |
-| `WeakKeyDict` | Rebuilds the table with copied keys | Throws `PointerCopyError`, because the table holds its keys as `WeakRef`s |
-| `FunctionWrapper` | Retains the original object pointer | The extension copies the callable storage and rebuilds the pointer |
-| `DiffCache` / `FixedSizeDiffCache` workspaces | Copies existing workspaces | The extension starts with empty workspace containers |
-| `IdSet` | From Julia 1.11, the copied set does not find most of its members | From Julia 1.11, rebuilds the set, so lookups work |
-| Partial `Array`s of inline pointer-containing element types (Julia 1.11+) | Copies every slot of the shared backing `Memory` | Copies only the visible elements into a separate `Memory` (unless `Memory{T}` or `MemoryRef{T}` has a custom method), so spare capacity does not raise `PointerCopyError` and partial slices do not share a `Memory` in the copy |
-| Optional non-isbits inline field described below | Calls the value's copy method | Copies its bits without a method call |
+| Value | `specialized_deepcopy` behavior |
+| --- | --- |
+| `Ptr`, `Cstring`, `Cwstring`, `Core.LLVMPtr` | Throws `PointerCopyError` unless a copy method handles ownership. Copying an address alone cannot keep its target alive. |
+| `WeakRef`, `WeakKeyDict` | Throws `PointerCopyError`. A field copy of a weak reference bypasses registration with the garbage collector. |
+| `FunctionWrapper` | Copies the callable storage and rebuilds the object pointer. With Base, the copy can still call the original stateful callable. |
+| `DiffCache`, `FixedSizeDiffCache` | Reuses a previously copied workspace or creates an empty one for `get_tmp`. |
+| `IdSet` (Julia 1.11+) | Rebuilds the identity index. Base's copied index can still contain the original members' object IDs. |
+| `Dict` and `Set` | Defers index repairs until the outermost copy returns, even for acyclic keys. See [Dictionary keys](#dictionary-keys). |
+| Partial arrays (Julia 1.11+) | Limits element-wise copying of inline, reference-free values to the visible range. See [Array storage](#array-storage). |
 
-The `IdSet` and `FunctionWrapper` rows fix defects of `Base.deepcopy`. From Julia 1.11, `Base.deepcopy` keeps the stale objectids of the original members in the index of the copied `IdSet`. With a `FunctionWrapper`, `Base.deepcopy` does not deep-copy a stateful callable properly: calls on the copy still use the state of the original.
+### Fields a constructor can leave unset
 
-Copying pointer bits neither copies nor keeps the target alive. A custom method must decide whether to share or duplicate the resource. A union such as `Union{Nothing, Ptr{Cvoid}}` is rejected only when it holds a pointer. A `WeakKeyDict` needs a method on the type that holds it, for example one that starts an empty table, as [test/examples/result_cache.jl](test/examples/result_cache.jl) shows.
+Julia can distinguish an unset reference from a stored object. An inline field containing only data bytes has no such flag. If a constructor omits it, its bytes can include an arbitrary address or an invalid nested union tag.
 
-The last row applies to fields that a constructor can leave unset, with a concrete, immutable, inline type containing no references or raw pointers. It applies **even when the field is initialized**. Unset bits can contain invalid Union tags, and there is no definedness flag to distinguish them. For a non-plain type `T`, declaring the field as `Union{T, Nothing}` allows its custom method to run.
+For these optional fields, the copier preserves the bytes without calling a method. If their type can contain a raw pointer, it throws `PointerCopyError`, even for an initialized instance. For example, `Ref(ptr)` and `Ref{typeof(ptr)}()` have the same layout.
 
-`specialized_deepcopy` does not call custom `Base.deepcopy_internal` methods of other packages. A type with such a method needs a `specialized_deepcopy_internal` method too. [Custom copy methods](#custom-copy-methods) describes how to write one.
+For an inline union field, this rule applies only to the member selected by the unset tag (the first in Julia's `Base.uniontypes` order). Other members use their normal copy methods. For example, a field declared as `Union{Nothing, Handle}` reads as `nothing` when unset, and an initialized `Handle` can use its ownership method. Copying an immutable struct stops at its first undefined reference field, as with `Base.deepcopy`.
 
-## Behavior shared with Base.deepcopy
+### Dictionary keys
 
-Structs are copied field by field without calling constructors. Declared types, const and atomic fields, and legitimately undefined fields are preserved. Mutable copies are registered before their fields are copied, allowing cycles.
+A key can refer back to its dictionary. Hashing a copied key during traversal can read an unfinished field or make two keys temporarily compare equal. The copier normally keeps the original slots. For a sparse dictionary it first builds a smaller index from the original keys. Once all fields are ready, it checks that each copied key finds its own slot. [Cyclic key example](test/testfixtures/examples/cyclic_key.jl)
 
-A **plain value** is an `isbitstype` value containing no raw pointer. It is returned unchanged without calling a custom method.
+The copier rebuilds a stale index in a separate table. If a key's hash or equality method raises `KeyError`, it retries missing lookups as it inserts entries into the copied dictionary itself. A chain of lookups using `get` can temporarily see default values.
 
-Special handling covers:
+Checks stop when no index changes. The copier allows up to 32 passes over the pending dictionaries, regardless of their size. Each rebuild can retry missing lookups for up to 32 rounds while it makes progress. Longer dependency chains can exceed these limits. Collisions and indexes that fail to stabilize raise `ArgumentError`. Persistent lookup errors and other errors from the key's methods propagate.
 
-- `Array`, `Memory`, `MemoryRef`: new storage. On Julia 1.11+, shared array storage stays shared within the copy. Julia 1.10 copies each array separately, as Base does.
-- `Dict` with plain, `String` or `Symbol` keys, or a union of these: the copy keeps the slots and replaces the keys and values, because the copy of such a key hashes the same. Other `Dict`s and `IdDict`: rebuilt tables with the copied keys. For a key whose hash changes during the copy, see [Different from Base.deepcopy](#different-from-basedeepcopy).
-- `Core.SimpleVector`: copied elements.
-- Strings, big numbers and locks: the methods of `Base.deepcopy`. Conditions get a copied lock and an empty wait queue.
-- Symbols, types, tasks, regular expressions, methods, method instances and `GlobalRef`: shared with the original.
-- Modules: rejected, as by Base.
+A dictionary needs no check if every copied key is identical (`===`) to its original, as numbers, symbols, strings and tuples of these are, whatever the declared key type. `IdDict` uses object identity and reinserts copied keys. A custom identity-based collection may also need to rebuild its index.
 
-Other identity-based collections may need a method that reinserts copied keys.
+### Array storage
+
+On Julia 1.11+, arrays that share a backing `Memory` normally share one copy of it. On Julia 1.10 each array gets its own buffer, as with Base.
+
+A partial array can have unused slots outside its visible range. Inline elements without GC references have no marker for an unused slot. Even a zeroed slot can violate the assumptions of a custom copy method. The default copier visits only visible elements when these types require element-wise copying.
+
+For pointer-free inline elements that require a copy method, such as a struct with a numeric union field, overlapping arrays keep their offsets into one copy of the full buffer. If a partial array is copied first, the copier tracks visited slots using one byte per slot. Later arrays run element methods only on newly exposed slots whose values still match the original under `===`.
+
+If a custom method changes values, finish copying related ranges before resizing a copied vector. A write identical to the original value is indistinguishable from an untouched slot.
+
+If the inline type can contain a raw pointer, the default copier uses a compact buffer to keep spare addresses out of the copy. The `copies` dictionary retains one entry per compacted range. Arrays covering the same range of the same memory reuse that buffer, even across calls. Different ranges can have separate buffers even if they overlap. If the full backing memory was copied first, the arrays reuse that copy.
+
+Custom `Memory` and `MemoryRef` methods must supply enough storage for the array at the copied offset. When copying the backing `Memory` directly, every slot is visible. Initialize reference-free inline elements that require a copy method before exposing that storage.
+
+### Other Base types
+
+The field copier bypasses constructors and preserves field types, const and atomic fields, and undefined references. It registers mutable copies before descending into their fields so cycles retain the same object. A **plain value** is an `isbitstype` value containing no raw pointers. The copier reuses it without calling a custom method.
+
+Strings, big numbers and `Core.SimpleVector` elements are copied. Locks are reset, and a copied condition starts with an empty wait queue. Symbols, types, tasks, regular expressions, methods, method instances and `GlobalRef` are shared.
 
 ## Custom copy methods
 
 Define `SpecializedDeepcopy.specialized_deepcopy_internal(x::YourType, copies)`. The `copies::IdDict{Any,Any}` argument maps originals to copies, some still under construction.
 
-In version 0.1, custom methods extended `specialized_deepcopy` with two arguments. To update such code, rename these methods, and their calls inside custom methods, to `specialized_deepcopy_internal`. Keep the other calls on `specialized_deepcopy`. A method that keeps the old name no longer runs for nested values, and copying a value of its type directly raises a `MethodError`.
+A custom `Base.deepcopy_internal` method from another package must be ported to this API to apply here. To migrate from version 0.1, rename two-argument `specialized_deepcopy` method definitions and their recursive calls to `specialized_deepcopy_internal`. Leave public entry points as `specialized_deepcopy`.
 
-Custom `Base.deepcopy_internal` methods of other packages must be ported to this API. Base and the standard libraries need no port: for each of their types with such a method, the package has a method of its own or calls Base's method. For pointers in Base containers, such as `Vector{Ptr{Cvoid}}`, define the method on your enclosing type.
+1. Return the same concrete type as `x`. The public entry points and generic field and container copiers check this and raise `TypeError` on a mismatch.
+2. Call `specialized_deepcopy_internal(value, copies)` for nested values. Never call `specialized_deepcopy` inside a copy method because that can finalize unfinished dictionaries.
+3. For mutable objects, return an existing `copies[x]` or register the new copy before following a reference back to it. Its fields may still be unfinished.
 
-1. Return the same type as `x`.
-2. Use `specialized_deepcopy_internal(value, copies)` for nested values. Never call `specialized_deepcopy` from `specialized_deepcopy_internal`, you may only call the internal version recursively.
-3. For mutable types, return an existing `copies[x]`, or register the new copy before following a reference that could lead back to `x`.
-4. Do not read fields of an unfinished copy obtained from `copies`.
+Always start a copy with `specialized_deepcopy`. Wait until it returns before looking up keys in a copied `Dict` or checking membership in a copied `Set`. A recursive call can return a table with the right entries in stale slots. Even without cycles, a lookup can throw `KeyError` or silently return a default.
+
+For a pointer in a Base container, such as `Vector{Ptr{Cvoid}}`, define the method on a type you own that holds the container. A method can also rebuild a weak-key cache on demand. [Weak-key cache example](test/testfixtures/examples/result_cache.jl)
 
 For example, deliberately share a lookup table:
 
@@ -119,29 +128,25 @@ function SpecializedDeepcopy.specialized_deepcopy_internal(x::OwnerIndex, copies
 end
 ```
 
-For externally allocated memory, see `ExternBuffer` in [test/examples/externally_allocated_memory.jl](test/examples/externally_allocated_memory.jl). Its method allocates independent storage, preserves both owners while copying bytes, and installs a finalizer.
+For externally allocated memory, see `ExternBuffer` in [test/testfixtures/examples/externally_allocated_memory.jl](test/testfixtures/examples/externally_allocated_memory.jl). Its method allocates independent storage, preserves both owners while copying bytes, and installs a finalizer.
 
 ### FunctionWrappers
 
-Loading FunctionWrappers.jl enables copying of callable storage and reconstruction of the wrapper's object pointer. [test/examples/wrapped_mutable_callable.jl](test/examples/wrapped_mutable_callable.jl) shows a callable with state: calls on the copy that `Base.deepcopy` makes change the original, and calls on the copy that this package makes do not. The extension requires FunctionWrappers 1.1.2 or later. Earlier versions cannot call any wrapper on Julia 1.10 or later, so the compat entry of the package excludes them.
+With FunctionWrappers 1.1.2 or later, the extension copies the wrapper's conversion root and points the wrapper at the copied storage. Base's standard conversion places the callable in an initialized `Ref`, so a wrapped callable can use its custom copy method even if it contains a pointer. A separate reference visited before the wrapper follows the ordinary rules for a `Ref`. [Stateful callable example](test/testfixtures/examples/wrapped_mutable_callable.jl)
 
-Standard `Base.RefValue` roots usually get their object pointer during copying. Custom conversion roots or methods, and cycles through unfinished boxed callables, defer initialization until the first call. Make that call before concurrent use: lazy initialization is not synchronized. Wrapper copying requires runtime dispatch and is **not trim-safe**.
+Custom pointer conversions and cycles through unfinished boxed callables can defer pointer initialization until the first call. Make that call before using the wrapper concurrently. The wrapper erases the callable type, so copying it requires runtime dispatch and fails trim verification.
 
 ### PreallocationTools
 
-Loading PreallocationTools.jl enables an extension for `DiffCache` and `FixedSizeDiffCache`. A cache keeps the workspaces that `get_tmp` allocates in an untyped container, `any_du` or `typed_du`, depending on the PreallocationTools version. Copying the entries of that container needs runtime dispatch. So the copy of each container is a new empty container, and `get_tmp` allocates the workspaces of the copy again on demand.
+The extension copies the data buffers of `DiffCache` and `FixedSizeDiffCache`. It memoizes one empty workspace container (`any_du` or `typed_du`, depending on the version) for `get_tmp` to fill on demand. If the graph already contains a copy of that container, the cache reuses it with its entries intact.
 
-Each container gets one copy, so caches that share a container, such as a cache and its `reshape`, also share it in the copy. If the copy reaches a container through another reference before it reaches a cache that holds it, the cache gets that copy, with its entries. The extension copies all other fields as the generic copier does, so the pointer rule, custom methods and the `TypeError` for a copy of another type apply to them. The trim tests cover copying a `DiffCache` backed by `Vector{Float64}`.
-
-`LazyBufferCache` and `GeneralLazyBufferCache` use the generic field copier. Their buffers are in a `Dict{Any, Any}`, so copying them needs runtime dispatch and is not trim-safe.
+The trim suite covers `DiffCache` with a `Vector{Float64}` buffer. `LazyBufferCache` and `GeneralLazyBufferCache` use the generic copier. Their `Dict{Any, Any}` buffers require runtime dispatch.
 
 ### SharedArrays and SparseArrays
 
-Loading SharedArrays enables an extension that copies a `SharedArray` with Base's method. The copy gets a new shared-memory segment on the same workers. A field copy would keep the original's segment, so the workers would write into the original. Base's method copies the bits of the elements. When the element type can hold a raw pointer, each element then gets the rule for array elements: the method for its type, or `PointerCopyError`.
+Each copied `SharedArray` gets a new shared-memory segment on the same workers. Pointer-containing elements use their ownership methods. Copying a reshaped `SharedArray` or its `sdata` separately also creates independent storage.
 
-Loading SparseArrays enables an extension for the CHOLMOD solve workspace, which SparseArrays defines from Julia 1.14. The workspace owns C buffers through raw pointers. Base's method makes the copy, a new, empty workspace that allocates its own buffers in a solve.
-
-CHOLMOD matrices and factorizations and UMFPACK factorizations also own C memory through raw pointers. From the SparseArrays of Julia 1.14, SparseArrays defines Base's method for them, and the extension calls it. The copy then gets C memory of its own. With an older SparseArrays, this package raises `PointerCopyError` for these types, and `Base.deepcopy` copies their addresses, which dangle after the original is freed.
+With Julia 1.14's SparseArrays, the extension uses the library's copy methods for CHOLMOD matrices, factorizations and solve workspaces, and for UMFPACK factorizations. A copied workspace starts empty and allocates its C buffers on demand. Older library versions lack these ownership methods and the package raises `PointerCopyError`.
 
 ## Trimmed programs
 
@@ -160,52 +165,39 @@ end
 
 This method requires the stored value to be an `Owner`. A reassigned closure capture lives in a `Core.Box` with an `Any` field and has the same dispatch problem.
 
-The inference hook permits recursive copy calls up to a **type depth of 16**, subject to Julia's hard limits. This counts nested type parameters, not graph depth: `Float64` has depth 1 and `Tuple{Vector{Float64}}` has depth 3. Deeper calls can fail trim compilation. [test/trim/shapes.jl](test/trim/shapes.jl) covers the boundary.
+The inference hook permits recursive copy calls up to a **type depth of 16**, subject to Julia's hard limits. A linked list can have any number of nodes at the same type depth. Nesting type parameters increases the depth from 1 for `Float64` to 3 for `Tuple{Vector{Float64}}`. Deeper calls can fail trim compilation. [Trim test cases](test/testfixtures/trim/shapes.jl)
 
-Concrete types alone do not guarantee a trim build: copy methods must also avoid runtime dispatch, and pointer restrictions still apply. Test the intended entry point with `juliac --trim=safe`.
+Test the intended entry point with `juliac --trim=safe`, including any custom methods it calls.
 
 ## Other limits and errors
 
-### Shared with Base.deepcopy
-
-`Base.deepcopy` has the same limits:
-
-- Copying is recursive, so a long linked list can overflow the stack. Both implementations raise `StackOverflowError`.
-- Objects must satisfy their type's initialization rules. An object with an illegally unset field, made through Julia internals, can crash either implementation.
-- A custom method that returns a value of the wrong type raises `TypeError`, at the top level and inside fields and arrays.
-- Copying a module raises `ErrorException`.
-- Each copied `SharedArray` gets a new segment of its own. A `reshape` of a `SharedArray`, and its `sdata` array, use the segment of the original, but their copies do not use the segment of the copy.
-- From Julia 1.11, neither implementation can copy a `GenericMemory` other than `Memory`, such as `AtomicMemory`. This package raises `PointerCopyError`, which names the `ptr` field and asks for a method. `Base.deepcopy` raises `TypeError: in new, expected DataType`. From Julia 1.15, it raises `ErrorException: GenericMemory has hidden fields and can only be allocated by the runtime`.
-
-### Different from Base.deepcopy
-
-In these cases, `Base.deepcopy` crashes or gives a broken copy, and this package tries to fix them:
-
-- If a dictionary key holds a reference to the dictionary, the copied dictionary receives the key before the copy sets the key's fields. When the key's hash reads those fields, `Base.deepcopy` reads them unset. On Julia 1.10 to 1.13 and 1.14-DEV, that crashed the process in our tests. Before the copy sets those fields, two different keys can also compare equal, so that one entry replaces the other. This package keeps the copied entries of each `Dict` whose key type can reach a mutable object, also through a raw pointer. After the copy, it refills a table that lost or misplaced an entry. Each pass checks that the table contains every copied key with its copied value. A refill can change the keys of another table, so the check repeats, with at most one pass more than the number of such tables. If the last pass still refills a table, the copy raises `ArgumentError` and drops no entry. Two copied keys of one such table that compare equal cause this error. Tables whose keys depend on each other in a cycle can also need more passes than the limit. [test/examples/cyclic_key.jl](test/examples/cyclic_key.jl) shows both results.
-- From Julia 1.11, `Base.deepcopy` keeps the stale objectids of the original members in the index of the copied `IdSet`, so the copied set does not find most of its members. This package rebuilds the set, so lookups work. On Julia 1.10, both implementations give the same result.
+- Traversal is recursive. A sufficiently long linked list can raise `StackOverflowError`.
+- Objects must satisfy their type's initialization rules. Using Julia internals to leave a required field unset can crash either copier.
+- Copying a module raises `ErrorException`, as with Base.
+- The package supports `Memory`. Other `GenericMemory` types, such as `AtomicMemory`, raise `PointerCopyError` because their storage is runtime-managed.
 
 ## Performance
 
-Run `julia --project bench/deepcopy.jl`. It reports the lowest batch-average time per copy over one second, plus allocated bytes. Recorded results on Julia 1.13.1, Apple M5 Pro:
+Run `julia --project bench/deepcopy.jl`. It reports the lowest batch-average time per copy over one second, plus allocated bytes. These measurements used one Julia 1.13.4 thread on an Apple M5 Pro.
 
 | Value | `Base.deepcopy` | `specialized_deepcopy` |
 | --- | --- | --- |
-| Numeric buffers (10 210 numbers in four vectors) | 0.98 µs, 84.7 kB | 0.80 µs, 84.3 kB |
-| Small value (a vector, a struct and a string) | 0.09 µs, 3.7 kB | 0.06 µs, 0.5 kB |
-| 10 000 mutable structs in a vector | 658 µs, 1.70 MB | 154 µs, 0.50 MB |
-| 100 media (nested structs, dicts and Union fields) | 126 µs, 375 kB | 37 µs, 253 kB |
-| Dict of 1 000 vectors, String keys | 123 µs, 391 kB | 77 µs, 301 kB |
-| Dict of 1 000 vectors, Symbol keys | 79 µs, 359 kB | 41 µs, 269 kB |
-| Dict of 1 000 vectors, mutable keys | 133 µs, 391 kB | 87 µs, 360 kB |
-| 1 000 immutable structs holding vectors | 352 µs, 1.11 MB | 128 µs, 761 kB |
-| 10 000 mutable structs in a `Vector{Any}` | 675 µs, 1.70 MB | 264 µs, 594 kB |
-| Linked list of 1 000 nodes | 71 µs, 122 kB | 47 µs, 122 kB |
-| 10 000 `Union{Missing, Float64}` elements | 394 µs, 1.12 MB | 25 µs, 179 kB |
-| 1 000 strings | 68 µs, 210 kB | 33 µs, 123 kB |
+| Numeric buffers (10 210 numbers in four vectors) | 1.06 µs, 84.7 kB | 0.89 µs, 84.3 kB |
+| Small value (a vector, a struct and a string) | 0.10 µs, 3.7 kB | 0.06 µs, 512 B |
+| 10 000 mutable structs in a vector | 719 µs, 1.70 MB | 169 µs, 512 kB |
+| 100 media (nested structs, dicts and Union fields) | 137 µs, 375 kB | 35 µs, 252 kB |
+| Dict of 1 000 vectors, String keys | 128 µs, 391 kB | 72 µs, 367 kB |
+| Dict of 1 000 vectors, Symbol keys | 83 µs, 359 kB | 42 µs, 269 kB |
+| Dict of 1 000 vectors, mutable keys | 142 µs, 391 kB | 83 µs, 386 kB |
+| 1 000 immutable structs holding vectors | 384 µs, 1.11 MB | 107 µs, 761 kB |
+| 10 000 mutable structs in a `Vector{Any}` | 714 µs, 1.70 MB | 238 µs, 512 kB |
+| Linked list of 1 000 nodes | 78 µs, 122 kB | 44 µs, 122 kB |
+| 10 000 `Union{Missing, Float64}` elements | 415 µs, 1.12 MB | 1.32 µs, 98.7 kB |
+| 1 000 strings | 72 µs, 210 kB | 32 µs, 81.2 kB |
 
 ## Julia internals
 
-Copy construction uses Julia's layout metadata (`T.name.n_uninitialized`, `Base.allocatedinline`, `Base.datatype_pointerfree`) and runtime field setters to preserve undefined and const fields. `Method.recursion_relation` adjusts inference for recursive copy calls, Array copying follows Julia's 1.11+ Memory layout, and Dict copying reads the slot bytes through `Base.isslotfilled`. These internal interfaces are covered by the ordinary and trim tests across supported versions.
+The field copier reads constructor and layout metadata (`n_uninitialized` and `Base.DataTypeFieldDesc`) and uses Julia's runtime setter for const fields. It uses `Method.recursion_relation` to guide inference for recursive calls. Container copying depends on Julia's array storage layout and dictionary slot representation.
 
 ## Tests
 
@@ -215,11 +207,9 @@ julia --project -e 'import Pkg; Pkg.test()'
 
 On Julia 1.12+, the suite also builds and runs a trimmed executable. Each trim shape compiles separately so shared compiled code cannot hide an inference failure.
 
-Released Julia versions also run Aqua on the package and JET on the package and extension copy methods. The main suite checks ambiguities with extensions loaded; Aqua's isolated ambiguity check loads only the package. QA uses a separate process and environment in `test/qa/Project.toml`. Prereleases skip QA because JET does not support them.
+The suite runs seeded and explicit fuzz cases, checks coverage of Base and standard-library copy methods, and tests ambiguities with extensions loaded. Released Julia versions also run Aqua and JET in the separate `test/qa` environment. CI exercises release and prerelease versions on Linux, macOS and Windows. [CI matrix](.github/workflows/CI.yml) · [Nightly matrix](.github/workflows/Nightly.yml)
 
-The suite also lists the `Base.deepcopy_internal` methods of Base and of every standard library of the running Julia version. The list must match the expected list for that version, and the package must handle each type in it. A Julia version without an expected list fails this check.
-
-The suite also runs a seeded fuzzer, [test/fuzz.jl](test/fuzz.jl), and explicit cases, [test/fuzz_cases.jl](test/fuzz_cases.jl). For long runs, see the headers of [scripts/fuzz_hammer.jl](scripts/fuzz_hammer.jl) and [scripts/fuzz_trim.jl](scripts/fuzz_trim.jl).
+The stress runners document their command-line options in [fuzz_hammer.jl](scripts/fuzz_hammer.jl) and [fuzz_trim.jl](scripts/fuzz_trim.jl).
 
 To run the suite on Julia 1.10 through the newest prerelease at once, with juliaup installed:
 

@@ -1,0 +1,13 @@
+[deps]
+BlockArrays = "8e7c35d0-a365-5155-bbbb-fb81a777f24e"
+FunctionWrappers = "069b7b12-0de2-55c6-9aab-29f3d0a68a2e"
+JuliaC = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
+PreallocationTools = "d236fae5-4411-538c-8e31-a6e3d9e00b46"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[compat]
+BlockArrays = "1"
+FunctionWrappers = "1.1.2"
+JuliaC = "0.3"
+PreallocationTools = "1"
+julia = "1.12"

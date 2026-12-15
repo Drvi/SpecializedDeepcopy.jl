@@ -1,7 +1,7 @@
 name = "SpecializedDeepcopy"
 uuid = "d9f839d0-568b-4a2d-afd8-98575451154f"
 authors = ["Tomas Drvostep <tomas.drvostep@juliahub.com>"]
-version = "0.2.3"
+version = "0.3.0"
 
 [weakdeps]
 FunctionWrappers = "069b7b12-0de2-55c6-9aab-29f3d0a68a2e"
@@ -23,6 +23,7 @@ LinearAlgebra = "1"
 OffsetArrays = "1"
 PreallocationTools = "1"
 Random = "1"
+Runtests = "0.1.2"
 SharedArrays = "1"
 SparseArrays = "1"
 Test = "1"
@@ -36,9 +37,10 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 OffsetArrays = "6fe1bfb0-de20-5000-8ca7-80f57d26f881"
 PreallocationTools = "d236fae5-4411-538c-8e31-a6e3d9e00b46"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Runtests = "632efd68-cd41-4e05-bd25-b86dc2150078"
 SharedArrays = "1a1011a3-84de-559e-8e89-a11a2f7dc383"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["BlockArrays", "Distributed", "FunctionWrappers", "LinearAlgebra", "OffsetArrays", "PreallocationTools", "Random", "SharedArrays", "SparseArrays", "Test"]
+test = ["BlockArrays", "Distributed", "FunctionWrappers", "LinearAlgebra", "OffsetArrays", "PreallocationTools", "Random", "Runtests", "SharedArrays", "SparseArrays", "Test"]

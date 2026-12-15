@@ -21,10 +21,20 @@ for channel in CHANNELS
 end
 
 # Separate environments prevent concurrent writes to the repository's Manifest.toml.
-const TEST = "import Pkg; Pkg.activate(mktempdir()); Pkg.develop(path = ARGS[1]); Pkg.test(\"SpecializedDeepcopy\")"
+const TEST = """
+import Pkg
+Pkg.activate(mktempdir())
+Pkg.develop(path = only(ARGS))
+Pkg.test("SpecializedDeepcopy")
+"""
 
 # File redirection hides terminal color support; pass on the caller's setting.
 const COLOR = get(stdout, :color, false) ? "yes" : "no"
+# Cap Runtests workers per channel when running all channels concurrently so they share the machine cleanly.
+const MAX_WORKERS = 4
+const CHILD_ENV = merge(ENV, isempty(strip(get(ENV, "RUNTESTS_WORKERS", ""))) ?
+    Dict("RUNTESTS_WORKERS" => string(min(MAX_WORKERS, cld(Sys.CPU_THREADS, length(CHANNELS))))) :
+    Dict{String, String}())
 
 stamp() = Libc.strftime("[%H:%M:%S]", time())
 
@@ -38,7 +48,8 @@ failed = String[]
         # Passing the filename twice opens it twice with separate offsets, so the streams can overwrite
         # each other. Share one handle instead.
         passed = open(log, "w") do io
-            success(pipeline(`julia +$channel --startup-file=no --color=$COLOR -e $TEST $REPO`; stdout = io, stderr = io))
+            cmd = setenv(`julia +$channel --startup-file=no --color=$COLOR -e $TEST $REPO`, CHILD_ENV)
+            success(pipeline(cmd; stdout = io, stderr = io))
         end
         seconds = round(time() - start; digits = 1)
         if passed

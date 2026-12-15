@@ -1,35 +1,45 @@
-# Preserve Base's special handling: share reflection objects, tasks and regexes; copy strings and
-# big numbers; reset locks; reject modules.
-const BaseCopied = Union{
-    String, Symbol, Module, Task, Regex, GlobalRef, Method, Core.MethodInstance,
-    BigInt, BigFloat, Base.AbstractLock,
-}
+const BaseShared = Union{Symbol, Task, Regex, GlobalRef, Method, Core.MethodInstance}
+const BaseCopied = Union{Module, BigInt, BigFloat}
 
+specialized_deepcopy_internal(x::BaseShared, copies) = x
 specialized_deepcopy_internal(x::BaseCopied, copies) = Base.deepcopy_internal(x, copies)::typeof(x)
 
-# Where Core defines them, as in Julia 1.15, Base shares cancellation token sources and gives a wait
-# entry, which has storage beyond its fields, a new entry from the runtime. A field copy of a wait entry
-# would lack that storage.
+function specialized_deepcopy_internal(x::String, copies)
+    cached = get(copies, x, _NOT_FOUND)
+    cached !== _NOT_FOUND && return cached::String
+    y = GC.@preserve x unsafe_string(pointer(x), sizeof(x))
+    copies[x] = y
+    return y
+end
+
+function specialized_deepcopy_internal(x::Base.AbstractLock, copies)
+    cached = get(copies, x, _NOT_FOUND)
+    cached !== _NOT_FOUND && return cached::typeof(x)
+    y = typeof(x)()
+    copies[x] = y
+    return y
+end
+
+# Wait entries have runtime-owned storage beyond their fields.
 @static if isdefined(Core, :CancellationTokenSource)
-    specialized_deepcopy_internal(x::Core.CancellationTokenSource, copies) = Base.deepcopy_internal(x, copies)::typeof(x)
+    specialized_deepcopy_internal(x::Core.CancellationTokenSource, copies) = x
 end
 @static if isdefined(Core, :WaitEntryN)
     specialized_deepcopy_internal(x::Core.WaitEntryN, copies) = Base.deepcopy_internal(x, copies)::typeof(x)
 end
 
-# Reset the wait queue and copy the lock. get! preserves a condition copy registered by a cycle
-# through the lock, keeping repeated conditions on one copied queue.
+# A cycle through the lock can register a copy before this constructor returns.
 function specialized_deepcopy_internal(x::Base.GenericCondition, copies)
     cached = get(copies, x, _NOT_FOUND)
     cached !== _NOT_FOUND && return cached::typeof(x)
-    y = typeof(x)(_copy_value(getfield(x, :lock), copies))
+    lock = getfield(x, :lock)
+    y = typeof(x)(_copy_value(lock, copies)::typeof(lock))
     return get!(copies, x, y)::typeof(x)
 end
 
 specialized_deepcopy_internal(x::Type, copies) = x
 
-# SimpleVector stores its elements outside its fields. `get!` keeps a copy registered by a cycle
-# through a mutable element, matching `Base.GenericCondition`, without hashing `x` per element.
+# SimpleVector has no element fields. A cycle through an element can register its copy first.
 function specialized_deepcopy_internal(x::Core.SimpleVector, copies)
     x === Core.svec() && return x
     cached = get(copies, x, _NOT_FOUND)
@@ -46,193 +56,243 @@ end
 # Field reconstruction would bypass the garbage collector's WeakRef registration.
 specialized_deepcopy_internal(::WeakRef, copies) = throw(PointerCopyError(WeakRef, nothing))
 
-# The copy of a plain, String or Symbol key is equal to the key and hashes the same: a plain value
-# bypasses custom methods, and a method for String or Symbol would be type piracy. So a Dict with
-# such keys keeps its slots, and the copy replaces its keys and values in place. Base.deepcopy
-# reinserts the entries unless the keys and values are bits types. Other keys can hash differently
-# in the copy: a key can hash by identity or by its fields, a method can change a tuple that holds
-# a type of its own, and a method can give a raw pointer another address. Those tables, and
-# IdDicts, are rebuilt by reinserting the copied keys.
-function _stable_hash(@nospecialize(K))
-    (_is_plain(K) || K === String || K === Symbol) && return true
-    return K isa Union && all(_stable_hash, Base.uniontypes(K))
-end
-@generated _stable(::Type{K}) where {K} = _stable_hash(K)
+# Sample at least 1/16 of the storage before extrapolating. The smaller of the two
+# batches discounts a dense prefix followed by unused capacity or shared values.
+_sample_size(total::Int) = max(64, cld(total, 32))
+const _MAX_ENTRIES = 8
 
-# Plain values, Symbols, and Unions of them copy as themselves with unchanged identity and hash.
-function _identity_copied(@nospecialize(K))
-    (_is_plain(K) || K === Symbol) && return true
-    return K isa Union && all(_identity_copied, Base.uniontypes(K))
+struct _EntrySample
+    start::Int   # length(copies) before the first element
+    middle::Int  # length(copies) after the first batch
+    count::Int   # elements copied
+    total::Int   # elements of the container
 end
-@generated _unchanged_key(::Type{K}) where {K} = _identity_copied(K)
+_EntrySample(copies, total::Int) = _EntrySample(length(copies), 0, 0, total)
+
+@inline function _count_element(s::_EntrySample, copies)
+    batch = _sample_size(s.total)
+    count = s.count + 1
+    middle = s.middle
+    if count == batch
+        middle = length(copies)
+    elseif count == 2 * batch && s.total > count
+        _reserve_rest!(copies, s.start, middle, s.total, batch)
+    end
+    return _EntrySample(s.start, middle, count, s.total)
+end
+
+@noinline function _reserve_rest!(copies, start::Int, middle::Int, total::Int, batch::Int)
+    added = min(middle - start, length(copies) - middle, _MAX_ENTRIES * batch)
+    added > 0 || return nothing
+    # Keep the capacity estimate representable on 32-bit Julia.
+    need = widen(length(copies)) + cld(widemul(added, total - 2 * batch), batch)
+    hint = need + (need >> 1)
+    # sizehint! doubles the hint for its slot count.
+    hint <= typemax(Int) >> 2 && sizehint!(copies, Int(hint))
+    return nothing
+end
+
+# Read the value inside get! so a tuple with union fields does not force
+# dynamic dispatch on the value type under --trim=safe.
+@inline _insert_slot!(dest, src, i) = get!(() -> src.vals[i], dest, src.keys[i])
+
+function _reindex(table::Dict)
+    out = sizehint!(empty(table), length(table))
+    for i in eachindex(table.slots)
+        Base.isslotfilled(table, i) || continue
+        _insert_slot!(out, table, i)
+    end
+    return out
+end
 
 function specialized_deepcopy_internal(x::D, copies) where {D <: Union{Dict, IdDict}}
     cached = get(copies, x, _NOT_FOUND)
     cached !== _NOT_FOUND && return cached::D
-    if _plain_or_plain_union(keytype(D)) && _plain_or_plain_union(valtype(D))
-        y = copy(x)
+    isempty(x) && return (copies[x] = empty(x))
+    K, V = keytype(D), valtype(D)
+    if x isa Dict
+        # Keep ordinary layouts, including one entry in 16 slots. Compact
+        # sparser tables using the original keys before copying any fields.
+        y = length(x) < length(x.slots) ÷ 16 ? _reindex(x) : copy(x)
         copies[x] = y
+        _copy_slots!(y, copies) && _check_later!(copies, y)
         return y
     end
-    if D <: Dict && _stable(keytype(D))
-        y = copy(x)
-        copies[x] = y
-        return _copy_slots!(y, copies)
-    end
+    _unchanged(K) && _unchanged(V) && return (copies[x] = copy(x))
     y = empty(x)
     copies[x] = y
-    isempty(x) && return y
     sizehint!(y, length(x))
-    if D <: Dict && !_settled(keytype(D))
-        entries = Vector{Pair{keytype(D), valtype(D)}}(undef, length(x))
-        _copy_entries!(y, x, copies, entries)
-        _check_later!(copies, y, entries)
-    else
-        _copy_entries!(y, x, copies, nothing)
-    end
+    _copy_entries!(y, x, copies)
+    length(y) == length(x) || throw(ArgumentError("distinct keys have equal copies in $D"))
     return y
 end
 
-# A key that refers back to its table, directly or through other objects, enters the copied table
-# before the copy has set all fields of the key and of the objects between them. Until then, its hash
-# and its equality can read placeholders, so the key can land in a wrong slot, and two keys can compare
-# equal for a moment, so that one entry replaces the other. So a Dict whose keys can change (see
-# _settled_key) keeps its copied entries, and the top-level call refills the table from them after the
-# copy has set every field, unless the table holds exactly those entries. A C function pointer for
-# each table type keeps the list of tables free of runtime dispatch.
-# The list is in `copies` under a mutable key: an IdDict hashes it by its address, which costs less
-# in each top-level call than the hash of a singleton instance.
+# A cyclic key's hash can read fields that have yet to be initialized. Copy its
+# table's occupied slots first and repair the index once the graph is complete.
 mutable struct _RebuiltTables end
 const _REBUILT_TABLES = _RebuiltTables()
 
-# A plain, String or Symbol key, or an immutable key whose fields have such types, is complete when
-# the copied table receives it, and no mutable object is reachable from it. So its hash and its
-# equality cannot change after the insertion, and its table needs no check. Any other type without
-# fields, such as a raw pointer, can lead to objects outside its fields. A type that refers to itself
-# through a Union field adds no other type.
-function _settled_key(@nospecialize(K), seen = Any[])
-    (_is_plain(K) || K === String || K === Symbol) && return true
-    any(T -> T === K, seen) && return true
-    push!(seen, K)
-    K isa Union && return all(T -> _settled_key(T, seen), Base.uniontypes(K))
-    return isconcretetype(K) && !ismutabletype(K) && fieldcount(K) > 0 && all(T -> _settled_key(T, seen), fieldtypes(K))
-end
-@generated _settled(::Type{K}) where {K} = _settled_key(K)
-
-# An IdDict finds a key by its identity, which does not change during the copy.
-_check_later!(copies, ::IdDict, entries) = nothing
-function _check_later!(copies, table::D, entries) where {D <: Dict}
-    tables = get!(Vector{Tuple{Ptr{Cvoid}, Any, Any}}, copies, _REBUILT_TABLES)::Vector{Tuple{Ptr{Cvoid}, Any, Any}}
-    push!(tables, (_check_table_function_pointer(D), table, entries))
+# Bound retries by dependency depth, independent of the number of unrelated keys.
+const MAX_TABLE_PASSES = 32
+const _TableChecks = Vector{Tuple{Ptr{Cvoid}, Any}}
+function _check_later!(copies, table::D) where {D <: Dict}
+    tables = get!(_TableChecks, copies, _REBUILT_TABLES)::_TableChecks
+    push!(tables, (_check_table_function_pointer(D), table))
     return nothing
 end
 
-# Refill the table from its copied entries unless it holds exactly them: as many entries, each key
-# found with its own value. Return whether it refilled the table.
-function _check_table!(table::Dict, entries)
-    if length(table) == length(entries)
-        ok = true
-        for (k, v) in entries
-            if get(table, k, _NOT_FOUND) !== v
-                ok = false
-                break
-            end
+# false = valid, true = replaced, nothing = collision awaiting another table.
+function _check_table!(table::Dict)
+    for i in eachindex(table.slots)
+        if Base.isslotfilled(table, i) && Base.ht_keyindex(table, table.keys[i]) != i
+            # Keep all entries available to keys that read their own table.
+            rebuilt = _reindex(table)
+            length(rebuilt) == length(table) || return nothing
+            _replace_table!(table, rebuilt)
+            return true
         end
-        ok && return false
     end
+    return false
+end
+
+# A key may look up another key in this very table. A separate index cannot
+# satisfy that lookup. Publish successful insertions and retry only missing ones.
+function _retry_lookups!(table::Dict, failure::KeyError)
+    original = copy(table)
+    pending = Int[i for i in eachindex(original.slots) if Base.isslotfilled(original, i)]
     empty!(table)
-    sizehint!(table, length(entries))
-    for (k, v) in entries
-        table[k] = v
+    try
+        for _ in 1:MAX_TABLE_PASSES
+            count = length(pending)
+            filter!(pending) do i
+                try
+                    _insert_slot!(table, original, i)
+                    return false
+                catch e
+                    e isa KeyError || rethrow()
+                    return true
+                end
+            end
+            isempty(pending) && break
+            length(pending) < count || throw(failure)
+        end
+        isempty(pending) || throw(failure)
+    catch
+        _replace_table!(table, original)
+        rethrow()
     end
-    return true
+    length(table) == length(original) && return true
+    # Keep every pair if two keys temporarily compare equal.
+    return _replace_table!(table, original)
 end
 
-# Defined after _check_table!: the generated @cfunction needs its binding, also when the package loads
-# without compiled modules.
+@generated function _replace_table!(table::D, rebuilt::D) where {D <: Dict}
+    fields = [:(setfield!(table, $i, getfield(rebuilt, $i))) for i in 1:fieldcount(D)]
+    return Expr(:block, fields..., :nothing)
+end
+
+# A typed callback keeps the heterogeneous queue callable under --trim=safe.
+struct _TableError
+    exception::Any
+end
+function _try_check_table!(table::Dict)
+    try
+        return _check_table!(table)
+    catch e
+        e isa KeyError || return _TableError(e)
+        try
+            return _retry_lookups!(table, e)
+        catch err
+            return _TableError(err)
+        end
+    end
+end
 @generated function _check_table_function_pointer(::Type{D}) where {D}
-    return :(@cfunction(_check_table!, Bool, (Ref{$D}, Ref{Vector{Pair{$(keytype(D)), $(valtype(D))}}})))
+    return :(@cfunction(_try_check_table!, Any, (Ref{$D},)))
 end
 
-# A refilled table can change the keys of another table whose hash or equality reads it, so the passes
-# repeat until none refills a table. The passes are limited to one more than the number of tables,
-# which settles tables whose keys depend on other tables without a cycle. If the last pass still
-# refills a table, the check raises an error instead of losing an entry: two copied keys of one table
-# are equal, or the keys of tables depend on each other in a cycle that needs more passes.
-function _check_tables!(copies)
+@inline function _check_tables!(copies)
+    isempty(copies) && return nothing
     tables = get(copies, _REBUILT_TABLES, nothing)
     tables === nothing && return nothing
-    list = tables::Vector{Tuple{Ptr{Cvoid}, Any, Any}}
-    passes = length(list) + 1
-    for _ in 1:passes
+    return _refill_tables!(copies, tables::_TableChecks)
+end
+
+@noinline function _refill_tables!(copies, list::_TableChecks)
+    # A lookup using get can see its default until the preceding key is indexed.
+    for pass in 1:MAX_TABLE_PASSES
         refilled = false
-        for (function_pointer, table, entries) in list
-            refilled |= ccall(function_pointer, Bool, (Any, Any), table, entries)
+        collision = false
+        missing_key = nothing
+        for (function_pointer, table) in list
+            result = ccall(function_pointer, Any, (Any,), table)
+            if result isa _TableError
+                e = result.exception
+                e isa KeyError && pass < MAX_TABLE_PASSES || throw(e)
+                missing_key = e
+            elseif result === nothing
+                collision = true
+            else
+                refilled |= result::Bool
+            end
         end
         if !refilled
-            # A later call with the same `copies` checks only its own tables: a refill of a table from
-            # this call would undo the changes that the caller made to it in between.
+            # Only a replacement can unblock a missing key or a collision.
+            missing_key === nothing || throw(missing_key)
+            collision && throw(ArgumentError("distinct Dict keys have equal copies"))
+            # A caller reusing this memo may mutate the completed tables between calls.
             delete!(copies, _REBUILT_TABLES)
             return nothing
         end
     end
-    throw(ArgumentError("the check of copied Dicts refilled a Dict in all $passes passes that it allows: two " *
-        "copied keys of one Dict are equal, or refilling a copied Dict changes the keys of another"))
+    throw(ArgumentError("copied Dict keys still collide or change their hash after $MAX_TABLE_PASSES passes"))
 end
 
-# Replace the keys and values of the filled slots in place; Base.isslotfilled reads the slot byte.
+# Copy the filled slots in place and return whether a key changed. A copy identical to the
+# original key, such as a number or a String, keeps its hash and equality, so its slot stays valid.
 @generated function _copy_slots!(y, copies)
     K, V = keytype(y), valtype(y)
     body = Expr[]
-    _identity_copied(K) || push!(body, :(k = keys[i]; $(_copy_with_expr(rhs -> :(keys[i] = $rhs), :k, K))))
-    _is_plain_or_plain_union(V) || push!(body, :(v = vals[i]; $(_copy_with_expr(rhs -> :(vals[i] = $rhs), :v, V))))
-    isempty(body) && return :y
+    # A copied String always equals its original. Skip comparing the bytes.
+    store_key = K === String ? (rhs -> :(keys[i] = $rhs)) : (rhs -> :(key = $rhs; keys[i] = key; changed |= key !== k))
+    _identity_copied(K) || push!(body, :(k = keys[i]; $(_copy_with_expr(store_key, :k, K))))
+    _identity_copied(V) || push!(body, :(v = vals[i]; $(_copy_with_expr(rhs -> :(vals[i] = $rhs), :v, V))))
+    isempty(body) && return false
     return quote
         keys, vals = y.keys, y.vals
+        changed = false
+        sample = _EntrySample(copies, length(y))
         for i in eachindex(vals)
             Base.isslotfilled(y, i) || continue
             $(body...)
+            sample = _count_element(sample, copies)
         end
-        return y
+        return changed
     end
 end
 
-# Generate these loops so _copy_expr can split declared key, value and element types, as for fields.
-# A pre-allocated vector `entries` keeps each copied pair.
-@generated function _copy_entries!(y, x, copies, entries)
+@generated function _copy_entries!(dest, x, copies)
     copy_key = _copy_expr(:k, keytype(x))
     copy_value = _copy_expr(:v, valtype(x))
-    if entries === Nothing
-        return quote
-            for (k, v) in x
-                key, value = $copy_key, $copy_value
-                y[key] = value
-            end
-            return y
-        end
-    end
     return quote
-        idx = 0
+        sample = _EntrySample(copies, length(x))
         for (k, v) in x
             key, value = $copy_key, $copy_value
-            y[key] = value
-            idx += 1
-            entries[idx] = key => value
+            dest[key] = value
+            sample = _count_element(sample, copies)
         end
-        return y
+        return dest
     end
 end
 
-# From Julia 1.11, an IdSet indexes its members by identity in fields of its own, and Base copies
-# that index unchanged, so the copied set does not find its copied members. Reinserting them
-# rebuilds the index; plain/Symbol members keep the same objectids and can copy directly. Before
-# 1.11, an IdSet wraps an IdDict, which the generic field copy rebuilds while keeping aliases to it,
-# as Base does.
+# Since Julia 1.11 an IdSet stores its own identity index. Older versions wrap an
+# IdDict, whose copier already rebuilds the index and preserves aliases to it.
 @static if !hasfield(Base.IdSet{Any}, :dict)
     function specialized_deepcopy_internal(x::S, copies) where {S <: Base.IdSet}
         cached = get(copies, x, _NOT_FOUND)
         cached !== _NOT_FOUND && return cached::S
-        if _unchanged_key(eltype(S))
+        E = eltype(S)
+        if _unchanged(E)
             y = copy(x)
             copies[x] = y
             return y
@@ -241,132 +301,191 @@ end
         copies[x] = y
         isempty(x) && return y
         sizehint!(y, length(x))
-        return _copy_members!(y, x, copies)
+        _copy_members!(y, x, copies)
+        length(y) == length(x) || throw(ArgumentError("distinct members have identical copies in $S"))
+        return y
     end
 
     @generated function _copy_members!(y, x, copies)
         step = _copy_with_expr(rhs -> :(push!(y, $rhs)), :k, eltype(x))
         return quote
+            sample = _EntrySample(copies, length(x))
             for k in x
                 $step
+                sample = _count_element(sample, copies)
             end
             return y
         end
     end
 end
 
-@generated function _copy_elements!(y, x, copies)
-    step = _copy_with_expr(rhs -> :(y[i] = $rhs), :xi, eltype(x))
+_inline_without_refs(@nospecialize(T)) = Base.isbitsunion(T) ||
+    (isconcretetype(T) && Base.allocatedinline(T) && Base.datatype_pointerfree(T))
+
+@generated function _copy_elements!(y, x, copies, indices = eachindex(y, x), shift = 0, seen = nothing)
+    T = eltype(x)
+    step = _copy_with_expr(rhs -> :(y[i - shift] = $rhs), :xi, T)
+    # Only a custom method can add memo entries for inline values without references.
+    sample = !_inline_without_refs(T)
     return quote
-        for i in eachindex(y, x)
+        $sample && (state = _EntrySample(copies, length(x)))
+        for i in indices
+            if seen !== nothing
+                seen[i] && continue
+                seen[i] = true
+                # A caller reusing the memo may have pushed into this spare slot.
+                y[i] === x[i] || continue
+            end
             if isassigned(x, i)
                 xi = x[i]
                 $step
             end
+            $sample && (state = _count_element(state, copies))
         end
         return y
     end
 end
 
 @static if isdefined(Base, :Memory)
-    # Spare or popped slots of a Memory with an inline pointer-containing element type are readable
-    # as raw pointers even when no Array covers them. When an Array covers only part of its Memory,
-    # pass its visible range to the default Memory copier so unreached spare capacity is skipped,
-    # while still routing through MemoryRef and Memory so custom methods run.
+    # Array -> MemoryRef -> Memory dispatches at both boundaries. A partial array passes
+    # its visible range to the Memory copier through the shared memo.
     mutable struct _PartialMemoryKey end
     const _PARTIAL_MEMORY = _PartialMemoryKey()
 
-    function _has_inline_raw_pointer(@nospecialize(T))
-        inline = isbitstype(T) || Base.isbitsunion(T) ||
-            (isconcretetype(T) && !ismutabletype(T) && Base.allocatedinline(T) && Base.datatype_pointerfree(T))
-        return inline && _holds_raw_pointer(T)
+    # As an IdDict key, this immutable range matches by Memory identity and bounds.
+    struct _ArrayRange
+        memory::Memory
+        first::Int
+        len::Int
+        rebase::Bool
     end
-    @generated _inline_raw_pointer(::Type{T}) where {T} = _has_inline_raw_pointer(T)
+    function _pending_range(mem, copies)
+        range = get(copies, _PARTIAL_MEMORY, nothing)
+        return range isa _ArrayRange && range.memory === mem ? range : nothing
+    end
 
-    @generated function _copy_element_range!(y, x, copies, first_idx::Int, last_idx::Int)
-        step = _copy_with_expr(rhs -> :(y[i] = $rhs), :xi, eltype(x))
-        return quote
-            for i in first_idx:last_idx
-                if isassigned(x, i)
-                    xi = x[i]
-                    $step
-                end
-            end
-            return y
+    function _needs_visible_range(@nospecialize(T))
+        # These slots have no undef marker. A popped slot can hold a pointer, and
+        # even a zeroed slot can violate a custom copier's constructor invariants.
+        return _inline_without_refs(T) && !_identity_copied(T)
+    end
+    @generated _visible_range(::Type{T}) where {T} = _needs_visible_range(T)
+    @generated _compact_range(::Type{T}) where {T} = _needs_visible_range(T) && _holds_raw_pointer(T)
+
+    # Pointer-free slices keep their offsets into one buffer. Only run custom
+    # methods for newly exposed slots, even across overlapping slices or cycles.
+    struct _CopiedSlots
+        memory::Memory
+    end
+    function _copy_shared!(x::Memory{T}, copies, pending) where {T}
+        key = _CopiedSlots(x)
+        partial = get(copies, key, nothing)
+        if partial === nothing
+            pending === nothing && return nothing
+            # Start with the original bytes so a later copy can recognize changed slots.
+            y = copy(x)
+            seen = fill!(Memory{Bool}(undef, length(x)), false)
+            copies[key] = (y, seen)
+        else
+            y, seen = partial::Tuple{Memory{T}, Memory{Bool}}
         end
+        if pending === nothing
+            copies[x] = y
+            delete!(copies, key)
+        end
+        indices = pending === nothing ? eachindex(x) : _indices(pending)
+        return _copy_elements!(y, x, copies, indices, 0, seen)
     end
+    _indices(r::_ArrayRange) = r.first:(r.first + r.len - 1)
 
-    # Construct an Array shell with an empty singleton Memory (0 bytes for every N, including N = 0).
     @generated _new_array(ref::MemoryRef{T}, dims::NTuple{N, Int}) where {T, N} = Expr(:new, Array{T, N}, :ref, :dims)
 
-    # Since Julia 1.11, Array stores its shape and a MemoryRef in `size` and `ref`. Register the
-    # shell before copying `ref` so cycles through elements or a custom Memory{T} method see one
-    # copied Array.
+    # A cycle through the Memory or one of its elements must see the registered shell.
     function specialized_deepcopy_internal(x::Array{T, N}, copies) where {T, N}
         cached = get(copies, x, _NOT_FOUND)
         cached !== _NOT_FOUND && return cached::Array{T, N}
         y = _new_array(memoryref(Memory{T}(undef, 0)), ntuple(_ -> 0, Val(N)))
         copies[x] = y
         ref = getfield(x, :ref)
-        if _inline_raw_pointer(T)
-            mem = getfield(ref, :mem)
-            off = Base.memoryrefoffset(ref)
-            len = length(x)
-            if off != 1 || len != length(mem)
-                prev = get(copies, _PARTIAL_MEMORY, nothing)
-                copies[_PARTIAL_MEMORY] = (mem, off, off + len - 1)
-                copied_ref = _copy_value(ref, copies)
-                prev === nothing ? delete!(copies, _PARTIAL_MEMORY) : (copies[_PARTIAL_MEMORY] = prev)
-                setfield!(y, :ref, copied_ref)
-                setfield!(y, :size, getfield(x, :size))
-                return y
-            else
-                prev = get(copies, _PARTIAL_MEMORY, nothing)
-                if prev !== nothing && first(prev::Tuple{Any, Int, Int}) === mem
-                    delete!(copies, _PARTIAL_MEMORY)
-                    copied_ref = _copy_value(ref, copies)
-                    copies[_PARTIAL_MEMORY] = prev
-                    setfield!(y, :ref, copied_ref)
-                    setfield!(y, :size, getfield(x, :size))
-                    return y
-                end
-            end
+        copied_ref = (_visible_range(T) ? _copy_visible_ref(x, ref, copies) : _copy_value(ref, copies))::MemoryRef{T}
+        # A custom Memory or MemoryRef copier can return shorter storage.
+        offset = Base.memoryrefoffset(copied_ref) - 1
+        0 <= offset <= length(getfield(copied_ref, :mem)) - length(x) ||
+            throw(DimensionMismatch("copied storage does not cover the array's visible range"))
+        dims = getfield(x, :size)
+        @static if VERSION < v"1.12-"
+            # Julia 1.11 derives a matrix's length from its Memory. Its array constructor
+            # slices oversized storage to match the dimensions.
+            copied_ref = Base._wrap(copied_ref, dims)
         end
-        setfield!(y, :ref, _copy_value(ref, copies))
-        setfield!(y, :size, getfield(x, :size))
+        setfield!(y, :ref, copied_ref)
+        setfield!(y, :size, dims)
         return y
     end
 
+    function _copy_visible_ref(x::Array, ref::MemoryRef, copies)
+        mem = getfield(ref, :mem)
+        off = Base.memoryrefoffset(ref)
+        len = length(x)
+        prev = get(copies, _PARTIAL_MEMORY, nothing)
+        if off != 1 || len != length(mem)
+            copies[_PARTIAL_MEMORY] = _ArrayRange(mem, off, len, false)
+        elseif prev isa _ArrayRange && prev.memory === mem
+            # A nested Array can cover the entire Memory of an outer partial Array.
+            copies[_PARTIAL_MEMORY] = nothing
+        else
+            return _copy_value(ref, copies)
+        end
+        try
+            return _copy_value(ref, copies)
+        finally
+            prev === nothing ? delete!(copies, _PARTIAL_MEMORY) : (copies[_PARTIAL_MEMORY] = prev)
+        end
+    end
+
     function specialized_deepcopy_internal(x::MemoryRef{T}, copies) where {T}
-        ref = memoryref(_copy_value(getfield(x, :mem), copies))
+        mem = getfield(x, :mem)
         i = Base.memoryrefoffset(x)
+        pending = _compact_range(T) ? _pending_range(mem, copies) : nothing
+        if pending !== nothing && i != 1
+            # Ask the default Memory copier to copy the range to offset 1.
+            pending = _ArrayRange(mem, pending.first, pending.len, true)
+            copies[_PARTIAL_MEMORY] = pending
+        end
+        copied_mem = _copy_value(mem, copies)::Memory{T}
+        ref = memoryref(copied_mem)
         # The initial reference also represents empty memory, where a bounds-checked move would fail.
-        return i == 1 ? ref : Core.memoryrefnew(ref, i, true)
+        i == 1 && return ref
+        # A full copy or a custom Memory copier retains the original offset.
+        pending !== nothing && get(copies, pending, nothing) === copied_mem && return ref
+        return Core.memoryrefnew(ref, i, true)
     end
 
     function specialized_deepcopy_internal(x::Memory{T}, copies) where {T}
-        if _inline_raw_pointer(T)
-            pending = get(copies, _PARTIAL_MEMORY, nothing)
-            if pending !== nothing
-                p_mem, first_idx, last_idx = pending::Tuple{Any, Int, Int}
-                if p_mem === x
-                    delete!(copies, _PARTIAL_MEMORY)
-                    cached = get(copies, x, _NOT_FOUND)
-                    cached !== _NOT_FOUND && return cached::Memory{T}
-                    # Do not memoize the partial copy under `x`: only `first_idx:last_idx` are copied.
-                    y = Memory{T}(undef, length(x))
-                    _copy_element_range!(y, x, copies, first_idx, last_idx)
-                    return y
-                end
-            end
-        end
+        pending = _visible_range(T) ? _pending_range(x, copies) : nothing
+        pending !== nothing && (copies[_PARTIAL_MEMORY] = nothing)
         cached = get(copies, x, _NOT_FOUND)
+        if pending !== nothing && _compact_range(T)
+            # Keep matching arrays together even if the full Memory was copied later.
+            compact = get(copies, pending, _NOT_FOUND)
+            compact !== _NOT_FOUND && return compact::Memory{T}
+            cached !== _NOT_FOUND && return cached::Memory{T}
+            first_idx, len, rebase = pending.first, pending.len, pending.rebase
+            # A custom MemoryRef copier may keep its original offset, even for an
+            # empty slice. Only the default copier opts into moving the slice to index 1.
+            capacity = rebase || first_idx == 1 ? len : first_idx + max(0, len - 1)
+            y = Memory{T}(undef, capacity)
+            copies[pending] = y
+            return _copy_elements!(y, x, copies, _indices(pending), rebase ? first_idx - 1 : 0)
+        end
         cached !== _NOT_FOUND && return cached::Memory{T}
-        y = _plain_or_plain_union(T) ? copy(x) : Memory{T}(undef, length(x))
+        if _visible_range(T) && !_compact_range(T)
+            shared = _copy_shared!(x, copies, pending)
+            shared !== nothing && return shared
+        end
+        y = _unchanged(T) ? copy(x) : Memory{T}(undef, length(x))
         copies[x] = y
-        if !_plain_or_plain_union(T)
-            # Every mutable element gets an entry; reserving them avoids repeated rehashing.
-            isconcretetype(T) && ismutabletype(T) && sizehint!(copies, length(copies) + length(x))
+        if !_unchanged(T)
             _copy_elements!(y, x, copies)
         end
         return y
@@ -376,11 +495,9 @@ else
     function specialized_deepcopy_internal(x::Array{T, N}, copies) where {T, N}
         cached = get(copies, x, _NOT_FOUND)
         cached !== _NOT_FOUND && return cached::Array{T, N}
-        y = _plain_or_plain_union(T) ? copy(x) : similar(x)
+        y = _unchanged(T) ? copy(x) : similar(x)
         copies[x] = y
-        if !_plain_or_plain_union(T)
-            # Every mutable element gets an entry; reserving them avoids repeated rehashing.
-            isconcretetype(T) && ismutabletype(T) && sizehint!(copies, length(copies) + length(x))
+        if !_unchanged(T)
             _copy_elements!(y, x, copies)
         end
         return y

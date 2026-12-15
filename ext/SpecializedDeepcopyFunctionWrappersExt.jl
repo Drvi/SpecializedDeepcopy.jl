@@ -1,95 +1,91 @@
 module SpecializedDeepcopyFunctionWrappersExt
 
 using FunctionWrappers: FunctionWrapper
-using SpecializedDeepcopy: SpecializedDeepcopy, specialized_deepcopy
+using SpecializedDeepcopy: SpecializedDeepcopy, specialized_deepcopy, specialized_deepcopy_internal
 
-# FunctionWrappers keeps the cconvert root in `obj` and the callable type in `objT`, both as Any.
-# The root keeps the callable's storage alive; `objptr` addresses it and `ptr` points to compiled code.
-# Register the wrapper before copying the root to preserve cycles. The Any fields require dispatch,
-# so this is not trim-safe.
-#
-# Base's RefValue conversion uses the Ref's storage or the assigned callable's address. Custom
-# roots or conversions may reach unfinished storage, so defer them until the first call. Setting
-# `ptr` to C_NULL uses FunctionWrappers' reinit_wrapper path, which rebuilds both pointers without
-# synchronization.
 function SpecializedDeepcopy.specialized_deepcopy_internal(x::FunctionWrapper{R, A}, copies) where {R, A}
     cached = get(copies, x, SpecializedDeepcopy._NOT_FOUND)
     cached !== SpecializedDeepcopy._NOT_FOUND && return cached::FunctionWrapper{R, A}
     y = ccall(:jl_new_struct_uninit, Any, (Any,), FunctionWrapper{R, A})::FunctionWrapper{R, A}
     copies[x] = y
-    root = getfield(x, :obj)
-    objT = getfield(x, :objT)
-    copied = SpecializedDeepcopy._copy_value(root, copies)::typeof(root)
-    setfield!(y, :obj, copied)
-    setfield!(y, :objT, objT)
-    # A cycle may reach an unfinished Ref. Mutable callables already have memoized copies, so fill
-    # the Ref before unsafe_convert reads it. Inline callables use the Ref's stable inline storage
-    # directly (unsafe_convert does not read copied.x), so let the outer Ref copy populate it once.
-    # Defer boxed immutables: filling the Ref now would create a box that the outer Ref copy later replaces.
-    if base_conversion(objT, root) && (isdefined(copied, :x) || ismutabletype(objT) || Base.allocatedinline(objT))
-        if !isdefined(copied, :x) && ismutabletype(objT)
-            setfield!(copied, :x, SpecializedDeepcopy._copy_value(root[], copies))
-        end
-        setfield!(y, :ptr, getfield(x, :ptr))
-        setfield!(y, :objptr, _base_ref_ptr(copied))
+    root, T = x.obj, x.objT
+    policy = _root_methods(root, T)
+    copied = if policy.copy_callable && copies isa IdDict{Any, Any}
+        _copy_assigned_ref(root, copies)
     else
-        setfield!(y, :ptr, C_NULL)
-        setfield!(y, :objptr, C_NULL)
+        SpecializedDeepcopy._copy_value(root, copies)::typeof(root)
     end
+    y.obj, y.objT = copied, T
+    # C_NULL tells FunctionWrappers to run its conversion on the first call, after the graph is ready.
+    y.objptr = x.ptr != C_NULL && policy.base_pointer ? _object_pointer(copied) : C_NULL
+    y.ptr = y.objptr == C_NULL ? C_NULL : x.ptr
     return y
 end
 
-# Extract T from the concrete RefValue type so `Ref{T}` is a compile-time constant instead of a
-# dynamic `apply_type(Ref, objT)` on every wrapper copy, and without relying on overridable `eltype`.
-_ref_param(::Base.RefValue{T}) where {T} = T
-_base_ref_ptr(copied::Base.RefValue{T}) where {T} = convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{T}, copied))
-
-# Cache `which(Base.unsafe_convert, ...)` per `(world, objT)` in an IdDict guarded by a lock held
-# only around the dictionary lookup/update (never around `which`). Any method definition advances
-# the world counter and clears the cache.
-const _CONVERSION_LOCK = ReentrantLock()
-const _CONVERSION_WORLD = Ref(UInt(0))
-const _CONVERSION_CACHE = IdDict{Any, Bool}()
-
-function _compute_base_conversion(::Type{T}) where {T}
-    return which(Base.unsafe_convert, Tuple{Type{Ref{T}}, Base.RefValue{T}}).module === Base &&
-           which(Base.unsafe_convert, Tuple{Type{Ptr{T}}, Base.RefValue{T}}).module === Base
+# Base's cconvert and convert initialize the Ref. Copy its callable directly when the generic
+# field copier would preserve its bits or reject a potentially unset pointer.
+function _copy_assigned_ref(root::Base.RefValue{T}, copies) where {T}
+    cached = get(copies, root, SpecializedDeepcopy._NOT_FOUND)
+    cached !== SpecializedDeepcopy._NOT_FOUND && return cached::Base.RefValue{T}
+    y = Base.RefValue{T}()
+    copies[root] = y
+    setfield!(y, :x, SpecializedDeepcopy._copy_value(getfield(root, :x), copies)::T)
+    return y
 end
 
-# Base's unsafe_convert(Ref{T}, root) delegates to unsafe_convert(Ptr{T}, root). Check both methods:
-# a user override at either level may read storage that is still being copied.
-function base_conversion(@nospecialize(objT), @nospecialize(root))
-    root isa Base.RefValue && _ref_param(root) === objT || return false
-    world = Base.get_world_counter()
-    lock(_CONVERSION_LOCK)
-    cached = try
-        _CONVERSION_WORLD[] == world ? get(_CONVERSION_CACHE, objT, nothing) : nothing
-    finally
-        unlock(_CONVERSION_LOCK)
-    end
-    cached !== nothing && return cached::Bool
-    ok = _compute_base_conversion(objT)
-    Base.get_world_counter() == world || return ok
-    lock(_CONVERSION_LOCK)
-    try
-        Base.get_world_counter() == world || return ok
-        if _CONVERSION_WORLD[] != world
-            empty!(_CONVERSION_CACHE)
-            _CONVERSION_WORLD[] = world
+function _object_pointer(root::Base.RefValue{T}) where {T}
+    # A cycle can reach an unfinished Ref. Its inline storage already has a stable address.
+    # A boxed callable has to be rooted here before its address can be used.
+    Base.allocatedinline(T) || isdefined(root, :x) || return C_NULL
+    return convert(Ptr{Cvoid}, Base.unsafe_convert(Ref{T}, root))
+end
+
+const _CUSTOM_ROOT = (base_pointer = false, copy_callable = false)
+const _ROOT_METHODS = IdDict{Any, typeof(_CUSTOM_ROOT)}()
+const _METHODS_LOCK = ReentrantLock()
+const _METHODS_WORLD = Ref(UInt(0))
+const _FIELD_COPY = which(specialized_deepcopy_internal, (Any, Any))
+
+_root_methods(root, T) = _CUSTOM_ROOT
+function _root_methods(root::Base.RefValue{T}, objT) where {T}
+    objT === T || return _CUSTOM_ROOT
+    world = ccall(:jl_get_tls_world_age, UInt, ())
+    lock(_METHODS_LOCK) do
+        if _METHODS_WORLD[] != world
+            empty!(_ROOT_METHODS)
+            _METHODS_WORLD[] = world
         end
-        _CONVERSION_CACHE[objT] = ok
-    finally
-        unlock(_CONVERSION_LOCK)
+        get!(_ROOT_METHODS, T) do
+            _lookup_root_methods(T, world)
+        end
     end
-    return ok
+end
+
+# Inspect the same methods that dispatch sees in the copying task. An ambiguous method counts as
+# custom, so ordinary dispatch can report it. Base's Ref conversion delegates to its Ptr conversion.
+function _method(f, types, world)
+    match = Base._which(Base.signature_type(f, types); world, raise = false)
+    return isnothing(match) ? nothing : match.method
+end
+function _base_method(f, types, world)
+    method = _method(f, types, world)
+    return method !== nothing && method.module === Base
+end
+function _lookup_root_methods(::Type{T}, world) where {T}
+    R = Base.RefValue{T}
+    base_pointer = _base_method(Base.unsafe_convert, (Type{Ref{T}}, R), world) &&
+                   _base_method(Base.unsafe_convert, (Type{Ptr{T}}, R), world)
+    copy_callable = SpecializedDeepcopy._unset_type(R, 1) === T && !SpecializedDeepcopy._is_plain(T) &&
+                    _base_method(Base.cconvert, (Type{Ref{T}}, T), world) &&
+                    _base_method(Base.convert, (Type{Ref{T}}, T), world) &&
+                    _method(specialized_deepcopy_internal, (R, IdDict{Any, Any}), world) === _FIELD_COPY
+    return (; base_pointer, copy_callable)
 end
 
 if ccall(:jl_generating_output, Cint, ()) == 1
-    let
-        specialized_deepcopy(FunctionWrapper{Float64, Tuple{Float64}}(identity))
-        empty!(_CONVERSION_CACHE)
-        _CONVERSION_WORLD[] = UInt(0)
-    end
+    specialized_deepcopy(FunctionWrapper{Float64, Tuple{Float64}}(identity))
+    empty!(_ROOT_METHODS)
+    _METHODS_WORLD[] = 0
 end
 
 end
