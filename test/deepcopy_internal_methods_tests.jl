@@ -78,13 +78,16 @@ end
     wait_entries = isdefined(Core, :WaitEntryN) ? ["Base: WaitEntryN"] : String[]
     from_1_14 = [common; memory; cancellation; wait_entries; "SparseArrays.CHOLMOD: CholmodWS";
         "SparseArrays.CHOLMOD: Dense, Factor, Sparse"; "SparseArrays.UMFPACK: UmfpackLU"]
+    # From Julia 1.15, SuiteSparse owns CHOLMOD and UMFPACK directly rather than inside SparseArrays.
+    from_1_15 = [common; memory; cancellation; wait_entries; "SuiteSparse.CHOLMOD: CholmodWS";
+        "SuiteSparse.CHOLMOD: Dense, Factor, Sparse"; "SuiteSparse.UMFPACK: UmfpackLU"]
     expected = Dict(
         v"1.10" => [common; shared_types],
         v"1.11" => [common; shared_types; memory],
         v"1.12" => [common; shared_types; memory],
         v"1.13" => [common; shared_types; memory],
         v"1.14" => from_1_14,
-        v"1.15" => from_1_14,
+        v"1.15" => from_1_15,
     )
     code = """
         for name in readdir(Sys.STDLIB)

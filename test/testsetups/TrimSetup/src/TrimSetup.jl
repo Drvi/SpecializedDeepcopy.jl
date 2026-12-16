@@ -39,7 +39,7 @@ function compile_trim(JuliaC::Module, file::AbstractString, log::AbstractString,
     isempty(image.instantiated_project) || rm(image.instantiated_project; recursive = true, force = true)
     # Strip ANSI color before matching either verifier diagnostic format.
     text = replace(read(log, String), r"\e\[[0-9;]*[A-Za-z]" => "")
-    verified = occursin("Verifier error", text) || occursin(r"Trim verify finished with [1-9]\d* errors", text)
+    verified = occursin("Verifier error", text) || occursin(r"Trim verify finished with [1-9]\d* errors?\b", text)
     rejected = verified && occursin("SpecializedDeepcopy", text)
     return rejected ? "rejected" : "failed", nothing
 end

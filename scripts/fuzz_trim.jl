@@ -109,7 +109,7 @@ function compile(run_dir, log)
     logged(() -> JuliaC.compile_products(image), log; mode = "w") && return "compiled", image
     # Strip ANSI color before matching either verifier diagnostic format.
     text = replace(read(log, String), r"\e\[[0-9;]*[A-Za-z]" => "")
-    verified = occursin("Verifier error", text) || occursin(r"Trim verify finished with [1-9]\d* errors", text)
+    verified = occursin("Verifier error", text) || occursin(r"Trim verify finished with [1-9]\d* errors?\b", text)
     rejected = verified && occursin("SpecializedDeepcopy", text)
     return rejected ? "rejected" : "build failed", nothing
 end
