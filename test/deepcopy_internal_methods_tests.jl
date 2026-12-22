@@ -175,7 +175,7 @@ end
     unlock(held)
 end
 
-@testitem "deepcopy_internal methods of SparseArrays" begin
+@testitem "deepcopy_internal methods of SparseArrays" skip = !Base.USE_GPL_LIBS begin
     using LinearAlgebra: cholesky, ldiv!, lu
     using SparseArrays: SparseArrays, sparse
 
