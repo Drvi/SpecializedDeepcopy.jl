@@ -278,7 +278,7 @@ The explicit cases, with values from `rng`.
 function cases(rng)
     all_cases = Case[cyclic_keys(rng), shared_owners(rng), tagged_keys(rng), identity_keys(rng),
         shared_result_tables(rng), diff_caches(rng), shared_arrays(rng), stateful_wrappers(rng)]
-    isdefined(SparseArrays.CHOLMOD, :CholmodWS) && push!(all_cases, cholmod_workspaces(rng))
+    isdefined(SparseArrays, :CHOLMOD) && isdefined(SparseArrays.CHOLMOD, :CholmodWS) && push!(all_cases, cholmod_workspaces(rng))
     return all_cases
 end
 
